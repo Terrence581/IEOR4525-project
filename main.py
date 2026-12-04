@@ -15,8 +15,8 @@ def load_dataset():
     import pandas as pd
 
     data = pd.read_parquet(cfg.DATASET_PATH)
-    if cfg.STOCKS:
-        data = data[data["stock"].isin(cfg.STOCKS)]
+    if cfg.ASSETS:
+        data = data[data["asset"].isin(cfg.ASSETS)]
     # TODO：检查主键唯一性、时间类型、所需字段和标签有效性。
     return data.sort_values(cfg.ID_COLUMNS).reset_index(drop=True)
 
@@ -42,8 +42,8 @@ def run_validation(development, mode):
 
 def run_individual(development):
     """实验一：每只股票分别做模型验证。"""
-    for stock, stock_data in development.groupby("stock"):
-        run_validation(stock_data, mode="individual")
+    for asset, asset_data in development.groupby("asset"):
+        run_validation(asset_data, mode="individual")
 
 
 def run_pooled(development):
@@ -63,7 +63,7 @@ def run_final_test(development, test):
     #    individual 逐股重训；pooled 合并；normalized_pooled 按股处理后合并。
     # 3. 在完整 development 上重新拟合预处理和模型，随后预测 test。
     # 4. 预测完成后调用 calculate_metrics，保存最终模型、test 预测和指标。
-    #    预测保留 stock、timestamp、任务、模型、mode 和 split="test"。
+    #    预测保留 asset、timestamp、任务、模型、mode 和 split="test"。
     # 5. test 指标只用于报告，不能据此返回修改参数或特征。
     raise NotImplementedError("训练组补充：读取确定配置、最终重训和测试。")
 

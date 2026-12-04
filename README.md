@@ -33,13 +33,13 @@ main.py：组织整个实验流程
 
 使用 **long format**：一行是一只股票的一个分钟预测时点。所有股票纵向合并，不为每只股票展开一套特征列。
 
-第一列为 `stock`，第二列为 `timestamp`，之后是 feature、label 和必要的辅助字段。注意这里的label是已经做过对齐的，也就是说t时刻对应就是t以后对应的label。以 `(stock, timestamp)` 为唯一主键，并按这两列排序。
+第一列为 `asset`，第二列为 `timestamp`，之后是 feature、label 和必要的辅助字段。注意这里的label是已经做过对齐的，也就是说t时刻对应就是t以后对应的label。以 `(asset, timestamp)` 为唯一主键，并按这两列排序。
 
 ### 数据示例
 
 下面的字段名和数值仅用于说明格式，不是真实计算结果，也不是最终特征清单。
 
-| stock | timestamp | ret_1m | rv_5m | relative_spread | … | y_log_rv_5m | y_log_rv_15m | valid_5m | valid_15m |
+| asset | timestamp | ret_1m | rv_5m | relative_spread | … | y_log_rv_5m | y_log_rv_15m | valid_5m | valid_15m |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |
 | NVDA | 2021-06-01 10:00 | 0.0010 | 0.0025 | 0.0004 | … | -5.80 | -5.20 | True | True |
 | TSLA | 2021-06-01 10:00 | -0.0008 | 0.0030 | NaN | … | -5.60 | -5.00 | True | True |
@@ -49,7 +49,7 @@ main.py：组织整个实验流程
 
 | 字段类别 | 类型与含义 | 是否输入模型 |
 | --- | --- | --- |
-| `stock` | 字符串股票代码 | 单股模式用于分组；需要身份特征时在训练阶段做 one-hot |
+| `asset` | 字符串股票代码 | 单股模式用于分组；需要身份特征时在训练阶段做 one-hot |
 | `timestamp` | datetime 分钟时间戳 | 用于时间切分和对齐，不直接作为普通数值特征 |
 | feature 列 | 数值特征，允许 NaN | 仅使用配置中明确列出的特征 |
 | label 列 | 对应期限的目标值，例如未来 RV 的对数 | 作为 y，不能混入 X |
@@ -74,7 +74,7 @@ main.py：组织整个实验流程
 | `DATASET_PATH`、`OUTPUT_DIR` | 读取总表、保存实验结果 |
 | `FEATURE_COLUMNS` | 明确选择 X 的列，避免把 label 和辅助字段误当特征 |
 | `LABEL_COLUMNS`、`TARGETS` | 将预测任务映射到 y 的列 |
-| `STOCKS` | 选择股票；空列表表示全部股票 |
+| `ASSETS` | 选择股票；空列表表示全部股票 |
 | `EXPERIMENTS`、`MODELS` | 选择训练方式和算法 |
 | `SPLIT_CONFIG` | 最终测试期、时间验证折、间隔及标签边界规则，待补充 |
 | `PARAM_GRIDS`、`PREPROCESS_CONFIG`、`SELECTION_METRIC` | 候选参数、预处理设置和选参指标，待补充 |
@@ -130,14 +130,14 @@ Ridge、Lasso、XGBoost 分别比较以下三种训练方式，另设历史波�
 
 | 结果 | 建议内容 |
 | --- | --- |
-| 预测表 | `stock`、`timestamp`、任务、模型、训练方式、fold、split、真实值、预测值、baseline |
+| 预测表 | `asset`、`timestamp`、任务、模型、训练方式、fold、split、真实值、预测值、baseline |
 | 指标表 | 对应实验/分组、实际样本数、各项指标及其尺度 |
 | 确定配置 | 选定特征、模型参数、预处理设置、时间划分和数据版本 |
 | 模型与图表 | 模型及配套处理参数、比较图和诊断图 |
 
 预测表格式示意（数值非真实结果，y 的尺度需统一）：
 
-| stock | timestamp | task | model | mode | fold | split | y_true | y_pred |
+| asset | timestamp | task | model | mode | fold | split | y_true | y_pred |
 | --- | --- | --- | --- | --- | --- | --- | ---: | ---: |
 | TSLA | 2021-06-01 10:00 | 5m | ridge | pooled | 1 | validation | -5.60 | -5.70 |
 

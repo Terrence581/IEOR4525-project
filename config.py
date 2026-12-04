@@ -4,7 +4,9 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent
 DATASET_PATH = PROJECT_ROOT / "data" / "processed" / "dataset.parquet"
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
-ID_COLUMNS = ["stock", "timestamp"]
+RAW_DIR = PROJECT_ROOT / "data" / "raw"  # 17 raw Bloomberg CSVs
+TIMEZONE = "America/New_York" # raw timestamps are already New York local time; only the label is attached
+ID_COLUMNS = ["asset", "timestamp"]
 
 # 默认只做验证；方案确定并保存后，手动改为 "test" 运行最终测试。
 RUN_STAGE = "validate"
@@ -17,7 +19,7 @@ TARGETS = ["5m", "15m", "30m"]
 
 # 可只运行其中一部分；股票列表为空表示使用全部股票。
 EXPERIMENTS = ["individual", "pooled", "normalized_pooled"]
-STOCKS = []
+ASSETS = []
 MODELS = ["ridge", "lasso", "xgboost"]
 
 # 训练组补充：最终测试期、开发集内部的时间验证折、间隔及标签跨界规则。
