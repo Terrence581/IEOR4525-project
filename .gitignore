@@ -1,0 +1,20 @@
+# Ignore data files, but keep directory placeholders and documentation
+data/**
+!data/**/
+!data/**/.gitkeep
+!data/**/README.md
+
+# Generated models, predictions, metrics, and figures
+outputs/
+
+# Python cache files and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS system files
+.DS_Store
+
+# Local environment variables and secrets
+.env
