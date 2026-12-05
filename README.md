@@ -10,7 +10,7 @@
 数据准备
 原始 CSV（data/raw/）
   → preprocess.py：拆分 Trade/Bid/Ask、清洗并按时间对齐
-  → 清洗表（data/clean/market_data.parquet）
+  → 清洗表：Trade、Bid、Ask 各一张（data/clean/trades.parquet、bids.parquet、asks.parquet）
   → features.py：同时生成 feature 和 label
   → 总表（data/processed/dataset.parquet）
 

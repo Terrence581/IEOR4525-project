@@ -108,7 +108,7 @@ def trading_activity_features(trade: pd.DataFrame, trading_dates=None) -> pd.Dat
         zscore = (volume - mean) / std.where(std > 0)
         keys = pd.MultiIndex.from_arrays([asset_data["date"], asset_data["minute"]])
         result.loc[asset_data.index, "volume_tod_zscore"] = (
-            zscore.stack(dropna=False).reindex(keys).to_numpy()
+            zscore.stack(future_stack=True).reindex(keys).to_numpy()
         )
 
     return result
