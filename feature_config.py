@@ -28,6 +28,13 @@ ACTIVITY_FEATURE_COLUMNS = (
     + ["volume_tod_zscore"]
 )
 
+# 新增流动性统计：候选窗口统一生成，训练时可选择单窗口或多窗口。
+LIQUIDITY_WINDOWS = (5, 15, 30)
+LIQUIDITY_FEATURE_COLUMNS = (
+    [f"spread_{stat}_{h}m" for stat in ("mean", "std") for h in LIQUIDITY_WINDOWS]
+    + [f"trade_minute_ratio_{h}m" for h in LIQUIDITY_WINDOWS]
+)
+
 # 4.4 跨资产特征使用的历史收益率和波动率。
 CROSS_ASSET_SOURCE_COLUMNS = (
     [f"ret_{h}m" for h in PRICE_RETURN_WINDOWS]

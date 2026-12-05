@@ -5,6 +5,8 @@ import pandas as pd
 import config as cfg
 import feature_config as fcfg
 
+from tqdm import tqdm
+
 
 def price_volatility_features(trade: pd.DataFrame) -> pd.DataFrame:
     """输入分钟 Trade 表，返回 asset、timestamp 和 19 个特征。
@@ -18,7 +20,7 @@ def price_volatility_features(trade: pd.DataFrame) -> pd.DataFrame:
     result[fcfg.PRICE_FEATURE_COLUMNS] = np.nan
 
     # 分股票、分交易日计算，shift 和 rolling 都不会跨日或跨股票。
-    for _, day in data.groupby(["asset", data["timestamp"].dt.date], sort=False):
+    for _, day in tqdm(data.groupby(["asset", data["timestamp"].dt.date], sort=False), desc="Calculating price volatility features"):
         close = day["close"]
         # Close 缺失、非正或无穷时设为 NaN，避免无效对数和除法。
         close = close.where((close > 0) & np.isfinite(close))
@@ -75,7 +77,7 @@ def trading_activity_features(trade: pd.DataFrame, trading_dates=None) -> pd.Dat
     data["date"] = data["timestamp"].dt.date
     data["minute"] = data["timestamp"].dt.hour * 60 + data["timestamp"].dt.minute
 
-    for _, day in data.groupby(["asset", "date"], sort=False):
+    for _, day in tqdm(data.groupby(["asset", "date"], sort=False), desc="Calculating trading activity features"):
         out = pd.DataFrame(index=day.index)
         for col in ("volume", "value", "ticks"):
             # 原值保留：零正常参与；NaN 不填补，不使用 log 变换。
@@ -132,6 +134,47 @@ def quote_liquidity_features(bid: pd.DataFrame, ask: pd.DataFrame) -> pd.DataFra
     return result.sort_values(keys).reset_index(drop=True)
 
 
+def rolling_liquidity_features(trade, bid, ask) -> pd.DataFrame:
+    """新增 9 列：滚动价差均值、标准差和有成交分钟比例。
+
+    输入为清洗后的连续分钟网格，支持普通列或命名索引。
+    只在新增价差统计内部过滤无效报价，不改变原有 relative_spread。
+    """
+    keys = ["asset", "timestamp"]
+    frames = [frame.reset_index() if "timestamp" not in frame.columns else frame.copy()
+              for frame in (trade, bid, ask)]
+    data = frames[0][keys + ["ticks"]].copy()
+    for frame, side in zip(frames[1:], ("bid", "ask")):
+        data = data.merge(frame[keys + ["close"]].rename(columns={"close": side}),
+                          on=keys, how="left", validate="one_to_one")
+    data = data.sort_values(keys).reset_index(drop=True)
+    result = data[keys].copy()
+    result[fcfg.LIQUIDITY_FEATURE_COLUMNS] = np.nan
+
+    for _, day in tqdm(data.groupby(["asset", data["timestamp"].dt.date], sort=False), desc="Calculating liquidity features"):
+        bid_close, ask_close = day["bid"], day["ask"]
+        valid = (np.isfinite(bid_close) & np.isfinite(ask_close)
+                 & (bid_close > 0) & (ask_close > 0) & (bid_close <= ask_close))
+        bid_close, ask_close = bid_close.where(valid), ask_close.where(valid)
+        spread = (ask_close - bid_close) / ((ask_close + bid_close) / 2)
+        # 缺失/异常 ticks 不冒充无成交；清洗层已填的 0 仍是有效无成交。
+        ticks = day["ticks"]
+        active = (ticks > 0).astype(float).where(np.isfinite(ticks) & (ticks >= 0))
+        out = pd.DataFrame(index=day.index)
+        for h in fcfg.LIQUIDITY_WINDOWS:
+            mean = spread.rolling(h, min_periods=1).mean()
+            std = spread.rolling(h, min_periods=2).std(ddof=0)
+            # 有效报价可不足 H 个，但必须已经经过完整 H 分钟，不跨日。
+            mean.iloc[:h - 1] = np.nan
+            std.iloc[:h - 1] = np.nan
+            out[f"spread_mean_{h}m"] = mean
+            out[f"spread_std_{h}m"] = std
+            out[f"trade_minute_ratio_{h}m"] = active.rolling(h, min_periods=h).sum() / h
+        result.loc[day.index, fcfg.LIQUIDITY_FEATURE_COLUMNS] = out[fcfg.LIQUIDITY_FEATURE_COLUMNS]
+
+    return result
+
+
 def calendar_features(data: pd.DataFrame) -> pd.DataFrame:
     """4.4 日历：09:30 编为 0，星期一至星期五编为 0 至 4。"""
     data = data.reset_index() if "timestamp" not in data.columns else data.copy()
@@ -175,7 +218,7 @@ def build_labels(trade: pd.DataFrame) -> pd.DataFrame:
         result[fcfg.LABEL_COLUMNS[f"{h}m"]] = np.nan
         result[f"valid_{h}m"] = False
 
-    for _, day in data.groupby(["asset", data["timestamp"].dt.date], sort=False):
+    for _, day in tqdm(data.groupby(["asset", data["timestamp"].dt.date], sort=False), desc="Calculating labels"):
         close = day["close"]
         close = close.where((close > 0) & np.isfinite(close))
         # 与历史 return/RV 相同：原始 NaN 用同日最后成交价，首次成交前不填。
@@ -202,11 +245,12 @@ def load_clean_data():
 
 
 def build_dataset(trade, bid, ask):
-    """以 Trade 的分钟主键为基准，合并 54 个特征和已对齐的标签。"""
+    """以 Trade 的分钟主键为基准，合并 63 个特征和已对齐的标签。"""
     price = price_volatility_features(trade)
     tables = [
         trading_activity_features(trade),
         quote_liquidity_features(bid, ask),
+        rolling_liquidity_features(trade, bid, ask),
         calendar_features(trade),
         cross_asset_features(price),
         build_labels(trade),
