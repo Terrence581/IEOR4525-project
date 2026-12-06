@@ -351,11 +351,9 @@ def train_model(train_data, target, model_name, mode, params=None):
     return model.fit(train, y)
 
 
-def load_dataset():
+def load_dataset(final_test=False, assets=None):
     """读取 long-format 总表，并检查训练要用的列。"""
     data = pd.read_parquet(cfg.DATASET_PATH)
-    if cfg.ASSETS:
-        data = data[data["asset"].isin(cfg.ASSETS)]
     missing_id = [column for column in cfg.ID_COLUMNS if column not in data.columns]
     if missing_id:
         raise KeyError(f"总表缺少主键列: {missing_id}")
@@ -364,6 +362,11 @@ def load_dataset():
     if data.duplicated(cfg.ID_COLUMNS).any():
         raise ValueError("总表的 (asset, timestamp) 不唯一。")
 
+    assets = cfg.ASSETS if assets is None else assets
+    if assets:
+        data = data[data["asset"].isin(assets)]
+    if final_test:
+        return data.sort_values(cfg.ID_COLUMNS).reset_index(drop=True)
     feature_columns = selected_feature_columns()
     missing = [column for column in feature_columns if column not in data.columns]
     for target in cfg.TARGETS:
@@ -377,12 +380,21 @@ def load_dataset():
     return data.sort_values(cfg.ID_COLUMNS).reset_index(drop=True)
 
 import argparse
+import gzip
 import json
+import re
 import time
 import warnings
+from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from sklearn.metrics import auc, precision_recall_curve, recall_score
+
+from feature_config import CROSS_ASSET_SOURCE_COLUMNS, LABEL_EPSILON
 from src.evaluation import calculate_metrics
+from src.features import cross_asset_features
 from src.models import historical_baseline
 
 HIGHER_IS_BETTER = {"r2", "r2_vs_baseline", "spearman", "pr_auc", "recall"}
@@ -401,9 +413,9 @@ def _as_timestamp(value, reference):
     """把配置里的日期转成与数据相同时区的 Timestamp；总表的 timestamp 带纽约时区。"""
     stamp = pd.Timestamp(value)
     tz = getattr(reference.dt, "tz", None)
-    if tz is not None and stamp.tzinfo is None:
-        stamp = stamp.tz_localize(tz)
-    return stamp
+    if tz is None:
+        return stamp if stamp.tzinfo is None else stamp.tz_convert(cfg.TIMEZONE).tz_localize(None)
+    return stamp.tz_localize(tz) if stamp.tzinfo is None else stamp.tz_convert(tz)
 
 
 def _basic_metrics(y_true, y_pred, y_baseline):
@@ -444,12 +456,12 @@ def _metrics(y_true, y_pred, y_baseline=None):
     return result
 
 
-def reserve_test(data):
+def reserve_test(data, split=None):
     """按 cfg.SPLIT_CONFIG 留出最终 test，返回 development、test。
 
     开发集末尾 t 的标签用到 t+1…t+H，若伸进 test 期，则该期限的 valid 置为 False。
     """
-    split = cfg.SPLIT_CONFIG
+    split = cfg.SPLIT_CONFIG if split is None else split
     if not split:
         raise ValueError("config.SPLIT_CONFIG 为空。")
     timestamps = data["timestamp"]
@@ -661,6 +673,9 @@ def _summarize_validation(results):
         "created": datetime.now().isoformat(timespec="seconds"),
         "dataset_path": str(cfg.DATASET_PATH),
         "feature_columns": selected_feature_columns(),
+        "categorical_features": list(cfg.CATEGORICAL_FEATURES),
+        "preprocess_config": dict(cfg.PREPROCESS_CONFIG),
+        "assets": list(cfg.ASSETS),
         "split": cfg.SPLIT_CONFIG,
         "selection_metric": cfg.SELECTION_METRIC,
         "choices": [c for r in results for c in r["choices"]],
@@ -673,82 +688,485 @@ def _summarize_validation(results):
     _log(f"结果已保存到 {out_dir}")
 
 
-def run_final_test(development, test):
-    """方案确定后单独运行：读取已保存配置、重训、测试，不再调参。"""
-    path = cfg.OUTPUT_DIR / "validate" / "selected_config.json"
-    if not path.exists():
+def _read_test_plan(path):
+    """读取验证生成的 choices，也接受之前单独交付的 experiments 格式。"""
+    if not path.is_file():
         raise FileNotFoundError(f"找不到 {path}，请先运行 validate 阶段。")
-    with open(path, encoding="utf-8") as f:
-        selected = json.load(f)
-    if selected["feature_columns"] != selected_feature_columns():
-        raise ValueError("当前特征列表与验证时不同；test 阶段不能更改方案，请重新验证。")
+    with path.open(encoding="utf-8") as stream:
+        plan = json.load(stream)
+    if not isinstance(plan, dict):
+        raise ValueError("验证配置应为 JSON 对象。")
+    if "dataset_path" in plan and Path(plan["dataset_path"]).name != Path(cfg.DATASET_PATH).name:
+        raise ValueError("当前数据集文件名与验证时不同，检查 --fake 和选参文件。")
 
-    out_dir = cfg.OUTPUT_DIR / "test"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    test_start = _as_timestamp(cfg.SPLIT_CONFIG["test_start"], development["timestamp"])
-    rows_out, predictions = [], []
-
-    for target in cfg.TARGETS:
-        choices = [c for c in selected["choices"] if c["task"] == target]
-        if not choices:
-            continue
-        dev_rows, test_rows = _task_rows(development, target), _task_rows(test, target)
-        gap = cfg.SPLIT_CONFIG.get("gap_minutes")
-        gap = _horizon_minutes(target) if gap is None else gap
-        train_rows = dev_rows[dev_rows["timestamp"] < test_start - pd.Timedelta(minutes=gap)]
-        _log(f"{target} | 用开发集 {len(train_rows):,} 行重训，test {len(test_rows):,} 行")
-        rows_out.append({"task": target, "mode": "-", "model": "baseline", "params": "{}",
-                         **_metrics(test_rows["_y"], test_rows["_y_base"], test_rows["_y_base"])})
-        for choice in choices:
-            model = train_model(train_rows, target, choice["model"], choice["mode"], choice["params"])
-            y_pred = model.predict(test_rows).to_numpy()
-            result = _metrics(test_rows["_y"], y_pred, test_rows["_y_base"])
-            rows_out.append({"task": target, "mode": choice["mode"], "model": choice["model"],
-                             "params": json.dumps(choice["grid_params"]), **result})
-            predictions.append(_prediction_frame(test_rows, target, choice["mode"], choice["model"],
-                                                 None, None, "test", y_pred))
-            _log(f"  {choice['mode']:<17} | {choice['model']:<7} | test RMSE {result.get('rmse', np.nan):.4f}")
-
-    summary = pd.DataFrame(rows_out)
-    summary.to_csv(out_dir / "summary.csv", index=False)
-    pd.concat(predictions, ignore_index=True).to_csv(out_dir / "predictions.csv.gz", index=False)
-    _log("最终 test 结果：")
-    print(summary.drop(columns="params").to_string(index=False, float_format="%.4f"))
-    _log(f"结果已保存到 {out_dir}")
+    if "choices" in plan:
+        columns = plan["feature_columns"]
+        categories = [column for column in plan.get("categorical_features", cfg.CATEGORICAL_FEATURES)
+                      if column in columns]
+        if "preprocess_config" not in plan:
+            _log("旧版验证配置未保存预处理设置，使用当前 config.PREPROCESS_CONFIG。")
+        runs = []
+        for choice in plan["choices"]:
+            run = {
+                **choice,
+                "id": choice.get("id", f"{choice['task']}_{choice['mode']}_{choice['model']}"),
+                "target": choice["task"],
+                "feature_columns": choice.get("feature_columns", columns),
+                "categorical_features": choice.get("categorical_features", categories),
+                "preprocess_config": choice.get("preprocess_config",
+                                                plan.get("preprocess_config", cfg.PREPROCESS_CONFIG)),
+            }
+            runs.append(run)
+        plan["experiments"] = runs
+    split = dict(plan.get("split") or cfg.SPLIT_CONFIG)
+    split["test_start"] = split.get("test_start") or "2021-07-01"
+    split["dev_start"] = split.get("dev_start") or split.get("development_start") or "2021-01-01"
+    if not split.get("test_end"):
+        split["test_end"] = str(pd.Timestamp(split["test_start"]) + pd.offsets.MonthBegin(1))
+    plan["split"] = split
+    return plan
 
 
-def main():
+def _check_test_runs(runs, available):
+    """在训练前校验全部锁定实验及模型输入。"""
+    if not isinstance(runs, list) or not runs:
+        raise ValueError("配置需要非空的 choices 或 experiments 列表。")
+    seen = set()
+    for run in runs:
+        if not isinstance(run, dict):
+            raise ValueError("experiments 中的每项都应是 JSON 对象。")
+        run_id = run.get("id", "")
+        if (not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", run_id)
+                or run_id.lower() in seen or run_id.lower().startswith("historical_baseline")):
+            raise ValueError(f"实验 id 重复或格式不合法: {run_id!r}")
+        seen.add(run_id.lower())
+        if run.get("target") not in cfg.LABEL_COLUMNS or run.get("model") not in MODEL_FACTORIES or run.get("mode") not in MODES:
+            raise ValueError(f"{run_id}: target、model 或 mode 无效。")
+        for key in ("params", "preprocess_config"):
+            if not isinstance(run.get(key), dict):
+                raise ValueError(f"{run_id}: 需要锁定的 {key} 字典。")
+        settings = run["preprocess_config"]
+        if ("impute_strategy" not in settings or "scale_linear_models" not in settings
+                or not isinstance(settings["scale_linear_models"], bool)):
+            raise ValueError(f"{run_id}: preprocess_config 需要 impute_strategy 和 scale_linear_models。")
+        columns = run.get("feature_columns")
+        categories = run.get("categorical_features")
+        if (not isinstance(columns, list) or not columns or not isinstance(categories, list)
+                or any(not isinstance(column, str) for column in columns + categories)):
+            raise ValueError(f"{run_id}: 需要 feature_columns 和 categorical_features 列表。")
+        if not set(categories).issubset(columns):
+            raise ValueError(f"{run_id}: categorical_features 必须来自 feature_columns。")
+        missing = set(columns) - available
+        if missing:
+            raise ValueError(f"{run_id}: 总表缺少特征 {sorted(missing)}。")
+        leave_out = run.get("leave_one_asset_out", False)
+        if not isinstance(leave_out, bool):
+            raise ValueError(f"{run_id}: leave_one_asset_out 应为 true 或 false。")
+        if leave_out and run["mode"] == "individual":
+            raise ValueError(f"{run_id}: 留一股票实验需要 pooled 或 normalized_pooled。")
+        per_asset = run.get("params_by_asset", {})
+        if not isinstance(per_asset, dict) or any(not isinstance(params, dict) for params in per_asset.values()):
+            raise ValueError(f"{run_id}: params_by_asset 应将股票代码映射到参数字典。")
+        if per_asset and run["mode"] != "individual":
+            raise ValueError(f"{run_id}: params_by_asset 只适用于 individual。")
+        classifier = run.get("high_volatility")
+        if classifier is not None:
+            if leave_out:
+                raise ValueError(f"{run_id}: 高波动分类请配置在普通实验中。")
+            keys = ("slope", "intercept", "probability_cutoff")
+            if (not isinstance(classifier, dict) or any(
+                not isinstance(classifier.get(key), (int, float)) or not np.isfinite(classifier[key])
+                for key in keys
+            ) or not 0 < classifier["probability_cutoff"] < 1):
+                raise ValueError(f"{run_id}: 高波动配置需要锁定的 slope、intercept 和 probability_cutoff。")
+        with _frozen_test_config(run):
+            selected_feature_columns()
+
+
+def _ny_time(value):
+    stamp = pd.Timestamp(value)
+    return stamp.tz_localize(cfg.TIMEZONE) if stamp.tzinfo is None else stamp.tz_convert(cfg.TIMEZONE)
+
+
+def _local_timestamps(series):
+    if series.isna().any():
+        raise ValueError("timestamp 不能缺失。")
+    return series.dt.tz_localize(cfg.TIMEZONE) if series.dt.tz is None else series.dt.tz_convert(cfg.TIMEZONE)
+
+
+def _test_bounds(split):
+    start, cutoff, end = (_ny_time(split[key]) for key in ("dev_start", "test_start", "test_end"))
+    if not start < cutoff < end:
+        raise ValueError("dev_start、test_start、test_end 必须依次递增。")
+    return start, cutoff, end
+
+
+@contextmanager
+def _frozen_test_config(run):
+    """将保存的配置传给现有训练接口，退出后恢复项目配置。"""
+    settings = {
+        "FEATURE_COLUMNS": run["feature_columns"],
+        "FEATURE_EXCLUDE": [],
+        "CATEGORICAL_FEATURES": run["categorical_features"],
+        "PREPROCESS_CONFIG": run["preprocess_config"],
+        # params 是验证组保存的完整参数。避免重新叠加当前 config 的默认值。
+        "MODEL_PARAMS": {},
+    }
+    original = {name: getattr(cfg, name) for name in settings}
+    try:
+        for name, value in settings.items():
+            setattr(cfg, name, value)
+        yield
+    finally:
+        for name, value in original.items():
+            setattr(cfg, name, value)
+
+
+def _test_rows(data, target, end):
+    """保留有效标签和完整窗口，剔除跨越已知数据中断的窗口。"""
+    h = int(target[:-1])
+    label = cfg.LABEL_COLUMNS[target]
+    times = _local_timestamps(data["timestamp"])
+    last_bar = times + pd.Timedelta(minutes=h)
+    valid = _as_valid_mask(data[f"valid_{target}"]).copy()
+    valid &= np.isfinite(pd.to_numeric(data[label], errors="coerce").to_numpy(dtype=float))
+    future_rv = pd.to_numeric(data[f"future_rv_{target}"], errors="coerce").to_numpy(dtype=float)
+    valid &= np.isfinite(future_rv) & (future_rv >= 0)
+    # timestamp 是 bar 起点。最后一根 bar 结束时结果才可用。
+    valid &= ((last_bar + pd.Timedelta(minutes=1) <= end) &
+              (last_bar.dt.normalize() == times.dt.normalize()) &
+              (times.dt.strftime("%H:%M") >= cfg.RTH_START) &
+              (last_bar.dt.strftime("%H:%M") <= cfg.RTH_END)).to_numpy()
+    for start, stop in getattr(cfg, "DATA_OUTAGES", ()):
+        overlaps = (times <= _ny_time(stop)) & (last_bar >= _ny_time(start))
+        valid &= ~overlaps.to_numpy()
+    return data.loc[valid]
+
+
+def _market_regime(development, test):
+    """用开发期全市场历史 RV 的三分位点定义市场状态。"""
+    dev_market = development.groupby("timestamp")["rv_30m"].mean().dropna()
+    if dev_market.empty:
+        return pd.Series("unknown", index=test.index)
+    low, high = dev_market.quantile([1 / 3, 2 / 3])
+    test_market = test["timestamp"].map(test.groupby("timestamp")["rv_30m"].mean())
+    regime = pd.Series("middle", index=test.index)
+    regime.loc[test_market < low] = "low"
+    regime.loc[test_market > high] = "high"
+    return regime.where(test_market.notna(), "unknown")
+
+
+def _fit_test_model(train, test, run, params):
+    fitted = train_model(train, run["target"], run["model"], run["mode"], params)
+    return fitted.predict(test)
+
+
+def _leave_one_asset_out(train, test, development, test_market, run):
+    """逐股留出，排除被留出股票对训练阶段跨资产特征的贡献。"""
+    prediction = pd.Series(np.nan, index=test.index, dtype=float)
+    columns = [
+        column for column in CROSS_ASSET_SOURCE_COLUMNS
+        if f"market_{column}" in run["feature_columns"]
+    ]
+    for asset, held_out in test.groupby("asset", sort=False):
+        other_train = train.loc[train["asset"] != asset]
+        if other_train.empty:
+            raise ValueError(f"{run['id']}: 留出 {asset} 后没有训练样本。")
+        if columns:
+            # 市场特征以完整的历史特征网格为参照，包括当时没有有效预测标签的行。
+            reference = development.loc[development["asset"] != asset]
+            cross = cross_asset_features(reference).set_index(cfg.ID_COLUMNS)
+            train_keys = pd.MultiIndex.from_frame(other_train[cfg.ID_COLUMNS])
+            other_train = other_train.copy()
+            held_out = held_out.copy()
+            reference_test = test_market.loc[test_market["asset"] != asset]
+            averages = reference_test.groupby("timestamp")[columns].mean()
+            for column in columns:
+                market_column = f"market_{column}"
+                other_train[market_column] = cross[market_column].reindex(train_keys).to_numpy()
+                held_out[market_column] = held_out["timestamp"].map(averages[column])
+        prediction.loc[held_out.index] = _fit_test_model(other_train, held_out, run, run["params"])
+    return prediction
+
+
+def _experiment_prediction(train, test, development, test_market, run):
+    with _frozen_test_config(run):
+        if run.get("leave_one_asset_out", False):
+            return _leave_one_asset_out(train, test, development, test_market, run)
+        overrides = run.get("params_by_asset", {})
+        if not overrides:
+            return _fit_test_model(train, test, run, run["params"])
+        prediction = pd.Series(np.nan, index=test.index, dtype=float)
+        for asset, asset_train in train.groupby("asset", sort=False):
+            asset_test = test.loc[test["asset"] == asset]
+            if not asset_test.empty:
+                params = {**run["params"], **overrides.get(asset, {})}
+                prediction.loc[asset_test.index] = _fit_test_model(asset_train, asset_test, run, params)
+        return prediction
+
+
+def _score_groups(data):
+    yield "overall", "all", data
+    for column in ("asset", "time_of_day", "market_regime"):
+        for group, subset in data.groupby(column, sort=True):
+            yield column, group, subset
+
+
+def _raw_variance(log_rv):
+    rv = np.maximum(np.exp(log_rv) - LABEL_EPSILON, 0.0)
+    return np.square(rv)
+
+
+def _regression_metrics(group):
+    if group.empty:
+        return dict(n=0, mae_log_rv=np.nan, rmse_log_rv=np.nan,
+                    r2_vs_baseline=np.nan, qlike=np.nan, spearman=np.nan)
+    actual = group["y_true"]
+    predicted = group["y_pred"]
+    error = actual - predicted
+    mse = (error ** 2).mean()
+    baseline_mse = ((actual - group["y_baseline"]) ** 2).mean()
+    forecast_variance = np.maximum(_raw_variance(predicted), LABEL_EPSILON ** 2)
+    true_variance = group["future_rv"] ** 2
+    actual_rank, predicted_rank = actual.rank(), predicted.rank()
+    rho = np.nan
+    if actual_rank.nunique() > 1 and predicted_rank.nunique() > 1:
+        rho = actual_rank.corr(predicted_rank)
+    return {
+        "n": len(group),
+        "mae_log_rv": error.abs().mean(),
+        "rmse_log_rv": np.sqrt(mse),
+        "r2_vs_baseline": 1 - mse / baseline_mse if baseline_mse > 0 else np.nan,
+        "qlike": (np.log(forecast_variance) + true_variance / forecast_variance).mean(),
+        "spearman": rho,
+    }
+
+
+def _classify_high_volatility(frame, train, run):
+    """用验证阶段拟合的概率映射为回归分数生成高波动概率。"""
+    settings = run["high_volatility"]
+    column = f"future_rv_{run['target']}"
+    thresholds = train.groupby("asset")[column].quantile(0.9)
+    threshold = frame["asset"].map(thresholds)
+    frame["high_volatility_rv_threshold"] = threshold
+    frame["high_volatility_actual"] = (frame["future_rv"] > threshold).where(threshold.notna())
+    logits = settings["slope"] * frame["y_pred"] + settings["intercept"]
+    frame["high_volatility_probability"] = 1 / (1 + np.exp(-np.clip(logits, -700, 700)))
+    frame["high_volatility_predicted"] = frame["high_volatility_probability"] >= settings["probability_cutoff"]
+
+
+def _classification_metrics(data):
+    data = data.dropna(subset=["high_volatility_actual", "high_volatility_probability"])
+    actual = data["high_volatility_actual"].astype(bool)
+    probability = data["high_volatility_probability"]
+    score = np.nan
+    if actual.nunique() == 2:
+        precision, recall, _ = precision_recall_curve(actual, probability)
+        score = auc(recall, precision)
+    return dict(
+        n=len(data),
+        n_high_volatility=int(actual.sum()),
+        pr_auc=score,
+        recall=recall_score(actual, data["high_volatility_predicted"]) if actual.any() else np.nan,
+        brier_score=((probability - actual.astype(int)) ** 2).mean(),
+    )
+
+
+def _evaluate_horizon(development, test, runs, regime, split, prediction_file):
+    target = runs[0]["target"]
+    _, cutoff, end = _test_bounds(split)
+    train = _test_rows(development, target, cutoff)
+    rows = _test_rows(test, target, end)
+    gap = pd.Timedelta(minutes=max(_horizon_minutes(target), split.get("gap_minutes") or 0))
+    train = train.loc[_local_timestamps(train["timestamp"]) < cutoff - gap]
+    if train.empty or rows.empty:
+        raise ValueError(f"{target}: 清理标签边界后没有足够的开发集或测试集数据。")
+    if _local_timestamps(rows["timestamp"]).min() - _local_timestamps(train["timestamp"]).max() < gap:
+        raise ValueError(f"{target}: 开发与测试预测时点之间不足 {gap}。")
+
+    frame = rows[cfg.ID_COLUMNS].copy()
+    minutes = _local_timestamps(rows["timestamp"])
+    minute = minutes.dt.hour * 60 + minutes.dt.minute - (9 * 60 + 30)
+    frame["time_of_day"] = pd.cut(minute, [-1, 59, 329, 389],
+                                  labels=["open", "midday", "close"]).astype("string").fillna("unknown")
+    frame["market_regime"] = regime.reindex(frame.index)
+    frame["y_true"] = rows[cfg.LABEL_COLUMNS[target]].astype(float)
+    frame["future_rv"] = rows[f"future_rv_{target}"].astype(float)
+    frame["y_baseline"] = historical_baseline(rows, target)
+    base_valid = np.isfinite(frame["y_baseline"])
+    predictions = {}
+    # 标准实验和留一股票实验各自在相同的有效行上比较。
+    common = {False: base_valid.copy(), True: base_valid.copy()}
+    for run in runs:
+        prediction = _experiment_prediction(train, rows, development, test, run)
+        finite = prediction.where(np.isfinite(prediction))
+        with np.errstate(over="ignore", invalid="ignore"):
+            finite = finite.where(np.isfinite(_raw_variance(finite)))
+        common[bool(run.get("leave_one_asset_out", False))] &= finite.notna()
+        predictions[run["id"]] = finite
+    for leave_out in {run.get("leave_one_asset_out", False) for run in runs}:
+        if not common[leave_out].any():
+            raise ValueError(f"{target} leave_one_asset_out={leave_out}: 没有可用于比较模型与基准的共同测试行。")
+
+    regression, classification, calibration = [], [], []
+    for run in runs + [
+        {"id": "historical_baseline", "model": "baseline", "mode": "-",
+         "leave_one_asset_out": leave_out}
+        for leave_out in (False, True)
+        if any(bool(item.get("leave_one_asset_out", False)) == leave_out for item in runs)
+    ]:
+        leave_out = bool(run.get("leave_one_asset_out", False))
+        experiment = run["id"]
+        baseline = run["model"] == "baseline"
+        out = frame.copy()
+        out["y_pred"] = frame["y_baseline"] if baseline else predictions[experiment]
+        out["in_common_sample"] = common[leave_out]
+        meta = dict(experiment=experiment, target=target, model=run["model"], mode=run["mode"],
+                    variant=run.get("variant", ""), leave_one_asset_out=leave_out, split="test")
+        for column, value in meta.items():
+            out[column] = value
+        if run.get("high_volatility") is not None:
+            _classify_high_volatility(out, train, run)
+        for dimension, key, group in _score_groups(out):
+            summary = dict(**meta, task=target, params=json.dumps(run.get("grid_params", run.get("params", {}))),
+                           group_by=dimension, group=str(key))
+            scored = group.loc[group["in_common_sample"]]
+            regression.append(dict(**summary, n_eligible=len(group), **_regression_metrics(scored)))
+            if run.get("high_volatility") is not None:
+                classification.append(dict(**summary, **_classification_metrics(group)))
+        if run.get("high_volatility") is not None:
+            prob = out.dropna(subset=["high_volatility_actual", "high_volatility_probability"])
+            bins = pd.cut(prob["high_volatility_probability"], np.linspace(0, 1, 11), include_lowest=True)
+            for interval, group in prob.groupby(bins, observed=True):
+                calibration.append(dict(
+                    **meta, bin=str(interval), n=len(group),
+                    mean_probability=group["high_volatility_probability"].mean(),
+                    observed_rate=group["high_volatility_actual"].mean(),
+                ))
+        if not baseline:
+            out["task"] = target
+            out["param_id"] = run.get("param_id")
+            out["fold"] = None
+            out = out.rename(columns={"y_baseline": "y_base"})
+            # Keep one schema even when only some experiments have classification.
+            columns = [
+                "asset", "timestamp", "task", "model", "mode", "param_id", "fold", "split",
+                "y_true", "y_pred", "y_base", "experiment", "variant", "leave_one_asset_out",
+                "future_rv", "in_common_sample", "time_of_day", "market_regime",
+                "high_volatility_rv_threshold", "high_volatility_actual",
+                "high_volatility_probability", "high_volatility_predicted",
+            ]
+            out.reindex(columns=columns).to_csv(prediction_file, index=False, header=prediction_file.tell() == 0)
+    return regression, classification, calibration
+
+
+def run_final_test(development, test, selected=None, output_dir=None):
+    """用完整开发集重训已选实验，并将留出预测和分组指标一次写入。"""
+    if selected is None:
+        selected = _read_test_plan(cfg.OUTPUT_DIR / "validate" / "selected_config.json")
+    split = selected["split"]
+    output = Path(output_dir or cfg.OUTPUT_DIR / "test")
+    if output.exists():
+        raise FileExistsError(f"输出目录已存在: {output}。请用 --test-output 指定新目录。")
+    available = set(development.columns) & set(test.columns)
+    runs = selected.get("experiments")
+    _check_test_runs(runs, available)
+    required = {"asset", "timestamp", "rv_30m"}
+    for run in runs:
+        target = run["target"]
+        required.update((f"rv_{target}", f"valid_{target}", f"future_rv_{target}", cfg.LABEL_COLUMNS[target]))
+        if run.get("leave_one_asset_out", False) and any(
+            name.startswith("market_") for name in run["feature_columns"]
+        ):
+            required.update(CROSS_ASSET_SOURCE_COLUMNS)
+    missing = required - available
+    if missing:
+        raise ValueError(f"测试所需的数据列缺失: {sorted(missing)}")
+    start, cutoff, end = _test_bounds(split)
+    dev_times = _local_timestamps(development["timestamp"])
+    test_times = _local_timestamps(test["timestamp"])
+    if (not dev_times.between(start, cutoff, inclusive="left").all()
+            or not test_times.between(cutoff, end, inclusive="left").all()):
+        raise ValueError("传入的开发集与测试集超出了已锁定的日期范围。")
+    development = development.reset_index(drop=True)
+    test = test.reset_index(drop=True)
+    regime = _market_regime(development, test)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".final-test-", dir=output.parent) as temporary:
+        staging = Path(temporary) / "results"
+        staging.mkdir()
+        regression, classification, calibration = [], [], []
+        with gzip.open(staging / "predictions.csv.gz", "wt", encoding="utf-8", newline="") as predictions:
+            for target in dict.fromkeys(run["target"] for run in runs):
+                _log(f"测试 {target}...")
+                results = _evaluate_horizon(development, test, [run for run in runs if run["target"] == target],
+                                            regime, split, predictions)
+                regression.extend(results[0])
+                classification.extend(results[1])
+                calibration.extend(results[2])
+        metrics = pd.DataFrame(regression)
+        metrics.to_csv(staging / "metrics.csv", index=False)
+        summary = metrics.loc[metrics["group_by"] == "overall"].rename(
+            columns={"mae_log_rv": "mae", "rmse_log_rv": "rmse"}
+        )
+        summary.to_csv(staging / "summary.csv", index=False)
+        if classification:
+            pd.DataFrame(classification).to_csv(staging / "classification_metrics.csv", index=False)
+            pd.DataFrame(calibration).to_csv(staging / "calibration.csv", index=False)
+        metadata = {
+            "dataset_path": str(cfg.DATASET_PATH),
+            "development_start": start.isoformat(),
+            "test_start": cutoff.isoformat(),
+            "test_end": end.isoformat(),
+            "n_development_rows": len(development),
+            "n_test_rows": len(test),
+            "plan": selected,
+        }
+        (staging / "run_config.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        staging.rename(output)
+    _log(f"最终测试结果: {output}")
+    return output
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=["validate", "test"], default=cfg.RUN_STAGE)
     parser.add_argument("--fake", action="store_true", help="读取 data/processed/fake_dataset.parquet")
-    args = parser.parse_args()
+    parser.add_argument("--selected-config", type=Path, help="验证配置，默认 outputs/validate/selected_config.json")
+    parser.add_argument("--test-output", type=Path, help="新的测试输出目录，默认 outputs/test")
+    args = parser.parse_args(argv)
     if args.fake:
         cfg.DATASET_PATH = cfg.PROJECT_ROOT / "data" / "processed" / "fake_dataset.parquet"
+    started = time.time()
+    if args.stage == "test":
+        path = args.selected_config or cfg.OUTPUT_DIR / "validate" / "selected_config.json"
+        selected = _read_test_plan(path)
+        data = load_dataset(final_test=True, assets=selected.get("assets"))
+        development, test = reserve_test(data, selected["split"])
+        result = run_final_test(development, test, selected, args.test_output)
+        _log(f"总耗时 {time.time() - started:.0f} 秒")
+        return result
+
     if not cfg.FEATURE_COLUMNS or any(t not in cfg.LABEL_COLUMNS for t in cfg.TARGETS):
         raise ValueError("请先在 config.py 中补充特征列表和任务对应的标签列。")
 
-    started = time.time()
     data = load_dataset()
     _log(f"读入 {cfg.DATASET_PATH.name}：{len(data):,} 行，{data['asset'].nunique()} 个资产，"
          f"{len(selected_feature_columns())} 个特征")
     development, test = reserve_test(data)
 
-    if args.stage == "validate":
-        # 日常开发只运行这里，test 不传入验证流程。
-        results = []
-        if "individual" in cfg.EXPERIMENTS:
-            results.append(run_individual(development))
-        if "pooled" in cfg.EXPERIMENTS:
-            results.append(run_pooled(development))
-        if "normalized_pooled" in cfg.EXPERIMENTS:
-            results.append(run_normalized_pooled(development))
-        _summarize_validation(results)
-    else:
-        # 方案确定后才执行最终测试。
-        run_final_test(development, test)
+    # 日常开发只运行这里，test 不传入验证流程。
+    results = []
+    if "individual" in cfg.EXPERIMENTS:
+        results.append(run_individual(development))
+    if "pooled" in cfg.EXPERIMENTS:
+        results.append(run_pooled(development))
+    if "normalized_pooled" in cfg.EXPERIMENTS:
+        results.append(run_normalized_pooled(development))
+    _summarize_validation(results)
     _log(f"总耗时 {time.time() - started:.0f} 秒")
 
 
 if __name__ == "__main__":
     main()
-
