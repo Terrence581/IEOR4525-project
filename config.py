@@ -42,24 +42,82 @@ MAX_FILL_MINUTES = 0
 DATA_OUTAGES = [("2021-05-05 11:27", "2021-05-05 11:31")]
 
 # 实验选择：从已生成的总表选列，不影响 features.py 生成哪些特征。
-# 数据组以后新增的列不会自动进入模型。要使用新列，把列名加进下面某一组，
-# 或直接写进 FEATURE_COLUMNS。只想用少数几列时，把 FEATURE_COLUMNS 改成
-# 例如 ["ret_1m", "rv_5m", "relative_spread"]。
+# 每次改下面的设置时同时改 RUN_NAME。验证和测试写到 outputs/<RUN_NAME>/，不会覆盖其他实验。
+# 先保持 RUN_STAGE = "validate"；该目录验证完成后，再把 RUN_STAGE 改成 "test"。
+# 测试使用该目录里保存的特征列表，不会重新读取这里的开关。
+#
+# 基准（三个流程、三个模型、三个期限）：RUN_NAME = "baseline"，下面保持默认。
+# 回望窗口（只跑 Pipeline 3）：EXPERIMENTS 只留 "normalized_pooled"，
+#   LOOKBACK_WINDOWS 分别设为 (5,)、(15,)、(30,) 和 (1, 5, 15, 30)，RUN_NAME 各用一个。
+#   只含该分钟窗口的列，加上没有分钟窗口的列。跨窗口比值只在相关窗口都选中时保留。
+# 报价和流动性：USE_QUOTE_FEATURES = False，窗口和流程按该实验设定，RUN_NAME 另起。
+#   关掉后去掉全部 10 列：relative_spread、价差均值和标准差、trade_minute_ratio。
+# 日内时段不用单独训练。baseline 测试会按 TEST_TIME_OF_DAY 给出分组指标。
+# volume_tod_zscore 的 20 日回望在 feature_config.py，改它需要重新生成总表。
+RUN_NAME = "baseline"
+USE_QUOTE_FEATURES = True
+LOOKBACK_WINDOWS = (1, 5, 15, 30)
+
+def _feature(column, windows=(), quote=False):
+    return {"column": column, "windows": tuple(windows), "quote": quote}
+
+_FEATURE_SPECS = []
+for _horizon in (1, 5, 15, 30):
+    _FEATURE_SPECS += [
+        _feature(f"ret_{_horizon}m", (_horizon,)),
+        _feature(f"rv_{_horizon}m", (_horizon,)),
+        _feature(f"market_ret_{_horizon}m", (_horizon,)),
+        _feature(f"market_rv_{_horizon}m", (_horizon,)),
+    ]
+for _horizon in (5, 15, 30):
+    _FEATURE_SPECS += [
+        _feature(f"range_{_horizon}m", (_horizon,)),
+        _feature(f"dist_high_{_horizon}m", (_horizon,)),
+        _feature(f"dist_low_{_horizon}m", (_horizon,)),
+        _feature(f"trade_minute_ratio_{_horizon}m", (_horizon,), quote=True),
+    ]
+    for _field in ("volume", "value", "ticks"):
+        _FEATURE_SPECS += [
+            _feature(f"{_field}_sum_{_horizon}m", (_horizon,)),
+            _feature(f"{_field}_mean_{_horizon}m", (_horizon,)),
+        ]
+    for _stat in ("mean", "std"):
+        _FEATURE_SPECS.append(_feature(f"spread_{_stat}_{_horizon}m", (_horizon,), quote=True))
+for _short, _long in ((5, 30), (15, 30)):
+    _FEATURE_SPECS += [
+        _feature(f"rv_intensity_ratio_{_short}_{_long}", (_short, _long)),
+        _feature(f"volume_ratio_{_short}_{_long}", (_short, _long)),
+    ]
+_FEATURE_SPECS += [
+    _feature(f"trade_{_field}") for _field in ("volume", "value", "ticks")
+]
+_FEATURE_SPECS += [
+    _feature("volume_tod_zscore"),
+    _feature("relative_spread", quote=True),
+    _feature("minute_from_open"),
+    _feature("day_of_week"),
+]
+
+def _columns_for(use_quote, windows):
+    selected = set(windows)
+    columns = []
+    for spec in _FEATURE_SPECS:
+        if spec["quote"] and not use_quote:
+            continue
+        if spec["windows"] and not set(spec["windows"]).issubset(selected):
+            continue
+        columns.append(spec["column"])
+    return columns
+
+# 报价和流动性共 10 列。trade_minute_ratio 统计有成交的分钟比例，框架把它和价差放在同一类。
+QUOTE_FEATURES = [spec["column"] for spec in _FEATURE_SPECS if spec["quote"]]
 PRICE_FEATURES = list(PRICE_FEATURE_COLUMNS)
 ACTIVITY_FEATURES = list(ACTIVITY_FEATURE_COLUMNS)
-QUOTE_FEATURES = ["relative_spread"]
 LIQUIDITY_FEATURES = list(LIQUIDITY_FEATURE_COLUMNS)
 CALENDAR_FEATURES = ["minute_from_open", "day_of_week"]
 CROSS_ASSET_FEATURES = [f"market_{column}" for column in CROSS_ASSET_SOURCE_COLUMNS]
-FEATURE_COLUMNS = (
-    PRICE_FEATURES
-    + ACTIVITY_FEATURES
-    + QUOTE_FEATURES
-    + LIQUIDITY_FEATURES
-    + CALENDAR_FEATURES
-    + CROSS_ASSET_FEATURES
-)
-# 从 FEATURE_COLUMNS 中去掉个别列，不必重写上面的列表。
+FEATURE_COLUMNS = _columns_for(USE_QUOTE_FEATURES, LOOKBACK_WINDOWS)
+# 再去掉个别列，不必改上面的开关。
 FEATURE_EXCLUDE = []
 # 这些列按类别做 one-hot，不再当作连续数值。新增类别列时把列名加到这里。
 CATEGORICAL_FEATURES = ["day_of_week"]
@@ -78,7 +136,9 @@ RUN_STAGE = "validate"
 # 再把选定的字典传给 train_model(..., params=...)。
 MODEL_PARAMS = {
     "ridge": {"alpha": 1.0},
-    "lasso": {"alpha": 1e-3, "max_iter": 20000},
+    # tol 放宽到 1e-3：价差、滚动合计和均值是完全共线的，默认 1e-4 会让最小的 alpha 迭代到上限。
+    # 预测几乎不变。网格搜索只改 alpha，这里的 max_iter 和 tol 会一起带上。
+    "lasso": {"alpha": 1e-3, "max_iter": 20000, "tol": 1e-3},
     "xgboost": {
         "n_estimators": 200,
         "max_depth": 4,
@@ -94,20 +154,34 @@ MODEL_PARAMS = {
         "verbosity": 0,
     },
 }
-# 线性模型不能接受 NaN，用训练集的中位数填补后再标准化。
-# XGBoost 保留 NaN。normalized_pooled 按股票标准化，不再做第二次整体标准化。
+# 线性模型不能接受 NaN，用训练集的中位数填补后，对最终特征矩阵做标准化。
+# normalized_pooled 会先按股票标准化，线性模型再做这一次整体标准化。
+# XGBoost 保留 NaN，不做整体标准化。
 PREPROCESS_CONFIG = {
     "impute_strategy": "median",
     "scale_linear_models": True,
 }
 
+# 测试期为一个月，并且 17 只股票在其中每个交易日都有数据。
+# 最早结束的是 NET、USX、TSLA、AMZN，最后交易日都是 2021-07-13。
+# test_end 不含当天，所以最后一根纳入测试的 bar 属于 2021-07-13。
+# 6 月 1 日至 6 月 13 日留在开发集里，最终测试前的重训会用到；不单独作为验证月，
+# 因为这个月被测试起点切开了。
 SPLIT_CONFIG = {
     "dev_start": "2021-01-01",
-    "test_start": "2021-07-01",   # 含
-    "test_end": "2021-08-01",     # 不含；删掉这一行则 test 包含 7 月 1 日之后的全部数据
-    "val_months": ["2021-03", "2021-04", "2021-05", "2021-06"],
+    "test_start": "2021-06-14",   # 含
+    "test_end": "2021-07-14",     # 不含
+    "val_months": ["2021-03", "2021-04", "2021-05"],
     "gap_minutes": None,
 }
+# 只影响 test 阶段的分组指标，不改变训练样本，也不筛选测试预测。
+# 每个时段左闭右开。bar 记的是起点，当天最后一根是 15:59，所以 end 用 16:00 能覆盖到收盘。
+# 想少测一个时段，从列表里删掉对应的一项即可。
+TEST_TIME_OF_DAY = [
+    {"name": "opening", "start": "09:30", "end": "11:30"},
+    {"name": "midday", "start": "11:30", "end": "14:00"},
+    {"name": "closing", "start": "14:00", "end": "16:00"},
+]
 # 验证组：各模型的候选参数。只写要搜索的参数，其余沿用 MODEL_PARAMS。
 PARAM_GRIDS = {
     "ridge": [{"alpha": a} for a in [0.1, 1.0, 10.0, 100.0]],

@@ -100,6 +100,7 @@ class _PreparedModel:
         self.training_assets = []
         self.imputer = None
         self.scaler = None
+        self.scale_linear = False
         self.category_encoder = None
         self.category_fill = {}
         self.asset_encoder = None
@@ -113,6 +114,10 @@ class _PreparedModel:
         self._check_feature_frame(data)
         self.training_assets = data["asset"].astype(str).drop_duplicates().tolist()
         self.n_train_rows = len(data)
+        # 拟合时记下是否标准化。预测时不再读 config，避免之后改配置就把尺度弄乱。
+        self.scale_linear = self.model_name in LINEAR_MODELS and bool(
+            cfg.PREPROCESS_CONFIG.get("scale_linear_models", True)
+        )
         if self.mode == "normalized_pooled":
             self._fit_asset_scale(data)
         features = self._transform(data, fitting=True)
@@ -168,16 +173,11 @@ class _PreparedModel:
         if self.mode == "normalized_pooled" and not numeric.empty:
             numeric = self._scale_by_asset(data, numeric)
 
-        scale_linear = (
-            self.model_name in LINEAR_MODELS
-            and cfg.PREPROCESS_CONFIG.get("scale_linear_models", True)
-            and self.mode != "normalized_pooled"
-        )
         impute = self.model_name in LINEAR_MODELS
         if not numeric.empty:
             values = numeric.to_numpy(dtype=float)
             if impute and self.mode == "normalized_pooled":
-                # 标准化后的 0 就是该股票自己的训练均值。
+                # 按股票标准化后的 0 就是该股票自己的训练均值。
                 values = np.where(np.isfinite(values), values, 0.0)
             elif impute:
                 if fitting:
@@ -194,12 +194,6 @@ class _PreparedModel:
                 else:
                     values = self.imputer.transform(values)
                 values = np.where(np.isfinite(values), values, 0.0)
-            if scale_linear:
-                if fitting:
-                    self.scaler = StandardScaler()
-                    values = self.scaler.fit_transform(values)
-                else:
-                    values = self.scaler.transform(values)
             blocks.append(values)
 
         if self.categorical_columns:
@@ -208,7 +202,16 @@ class _PreparedModel:
             blocks.append(self._encode_asset(data, fitting))
         if not blocks:
             raise ValueError("没有可用特征。检查 FEATURE_COLUMNS 和 CATEGORICAL_FEATURES。")
-        return blocks[0] if len(blocks) == 1 else np.hstack(blocks)
+        features = blocks[0] if len(blocks) == 1 else np.hstack(blocks)
+        # Ridge / Lasso 的惩罚对特征尺度敏感。三种训练方式都在最终矩阵上再做一次
+        # 标准化，包括 one-hot。normalized_pooled 在此之前已经按股票分开标准化。
+        if self.scale_linear:
+            if fitting:
+                self.scaler = StandardScaler()
+                features = self.scaler.fit_transform(features)
+            else:
+                features = self.scaler.transform(features)
+        return features
 
     def _category_frame(self, data):
         frame = data[self.categorical_columns].copy()
@@ -318,11 +321,12 @@ def train_model(train_data, target, model_name, mode, params=None):
     mode
         ``individual``：每只股票单独拟合，不做股票 one-hot。
         ``pooled``：所有股票一起拟合。线性模型用全体训练集做一次标准化。
-        ``normalized_pooled``：用训练集里每只股票自己的均值和标准差做标准化，
+        ``normalized_pooled``：先用训练集里每只股票自己的均值和标准差做标准化，
         并加上股票 one-hot。训练集没见过的股票退回全体均值和标准差，one-hot 为 0。
 
-    线性模型在训练集上做中位数填补。XGBoost 保留 NaN。填补和标准化的统计量
-    都只来自这次传入的训练集。``params`` 覆盖 config.MODEL_PARAMS 里的同名项。
+    Ridge 和 Lasso 在三种方式下都会把最终特征矩阵（含 one-hot）按训练集标准化。
+    线性模型先做中位数填补；XGBoost 保留 NaN，也不做这一次整体标准化。
+    填补和标准化的统计量都只来自这次传入的训练集。``params`` 覆盖 config.MODEL_PARAMS 里的同名项。
     """
     if model_name not in MODEL_FACTORIES:
         known = ", ".join(MODEL_FACTORIES)
@@ -531,6 +535,19 @@ def _full_params(model_name, params):
     return resolved
 
 
+def _select_best(frame, keys, metric):
+    """按各折平均指标选参数。并列时保留网格里更靠前的一组。"""
+    if frame.empty or metric not in frame.columns:
+        return frame.iloc[0:0].copy()
+    scored = frame.replace([np.inf, -np.inf], np.nan).dropna(subset=[metric])
+    if scored.empty:
+        return scored
+    scored = scored.sort_values([*keys, "param_id"])
+    picker = scored.groupby(list(keys), sort=False)[metric]
+    higher = metric in HIGHER_IS_BETTER
+    return scored.loc[picker.idxmax() if higher else picker.idxmin()].reset_index(drop=True)
+
+
 def _prediction_frame(rows, target, mode, model_name, param_id, fold, split, y_pred):
     return pd.DataFrame({
         "asset": rows["asset"].to_numpy(),
@@ -543,16 +560,24 @@ def _prediction_frame(rows, target, mode, model_name, param_id, fold, split, y_p
     })
 
 
+def _experiment_dir(*parts):
+    """当前实验的输出目录：outputs/<RUN_NAME>/...。不同 RUN_NAME 的结果互不覆盖。"""
+    name = str(getattr(cfg, "RUN_NAME", "baseline")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        raise ValueError("config.RUN_NAME 只能包含字母、数字、下划线和连字符，且不能为空。")
+    return cfg.OUTPUT_DIR.joinpath(name, *parts)
+
+
 def run_validation(development, mode):
     """只使用开发集做时间验证和选参数，不接收 test。
 
     对每个期限、模型和候选参数：每一折用 train_model 在训练段拟合（填补、标准化等
     只用训练段），对验证段 predict，再计算指标。按 cfg.SELECTION_METRIC 的各折平均
-    选参数。individual 模式下同一组参数用于所有股票（由 train_model 逐股拟合）。
+    选参数。individual 模式下每只股票单独选参，pooled 和 normalized_pooled 仍各共用一组。
     """
-    out_dir = cfg.OUTPUT_DIR / "validate" / mode
+    out_dir = _experiment_dir("validate", mode)
     out_dir.mkdir(parents=True, exist_ok=True)
-    metric_rows, predictions = [], []
+    metric_rows, asset_rows, predictions = [], [], []
 
     for target in cfg.TARGETS:
         rows = _task_rows(development, target)
@@ -578,8 +603,21 @@ def run_validation(development, mode):
                     metric_rows.append({"task": target, "model": model_name, "param_id": param_id,
                                         "params": json.dumps(params), "fold": k,
                                         **_metrics(val_part["_y"], y_pred, val_part["_y_base"])})
-                    predictions.append(_prediction_frame(val_part, target, mode, model_name,
-                                                         param_id, k, "validation", y_pred))
+                    frame = _prediction_frame(val_part, target, mode, model_name,
+                                              param_id, k, "validation", y_pred)
+                    predictions.append(frame)
+                    if mode == "individual":
+                        scored = frame.copy()
+                        scored["asset"] = scored["asset"].astype(str)
+                        for asset, part in scored.groupby("asset", sort=False):
+                            asset_metrics = _metrics(part["y_true"], part["y_pred"], part["y_base"])
+                            if asset_metrics.get("n", 0) == 0 or cfg.SELECTION_METRIC not in asset_metrics:
+                                continue
+                            asset_rows.append({
+                                "task": target, "model": model_name, "asset": asset,
+                                "param_id": param_id, "params": json.dumps(params), "fold": k,
+                                **asset_metrics,
+                            })
                 scores = [r[cfg.SELECTION_METRIC] for r in metric_rows
                           if r["task"] == target and r["model"] == model_name and r["param_id"] == param_id]
                 _log(f"  {mode} | {target} | {model_name:<7} | 参数{param_id} {params} | "
@@ -588,28 +626,69 @@ def run_validation(development, mode):
     if not metric_rows:
         return {"choices": [], "predictions": pd.DataFrame()}
 
-    # ---- 选参：各折平均 ----
+    # ---- 选参：各折平均。individual 再按股票各选一组 ----
     fold_metrics = pd.DataFrame(metric_rows)
     numeric = [c for c in fold_metrics.columns
-               if c not in ("task", "model", "param_id", "params", "fold")
+               if c not in ("task", "model", "param_id", "params", "fold", "asset")
                and pd.api.types.is_numeric_dtype(fold_metrics[c])]
     average = fold_metrics.groupby(["task", "model", "param_id", "params"], as_index=False)[numeric].mean()
     metric = cfg.SELECTION_METRIC
-    higher = metric in HIGHER_IS_BETTER
-    grouped = average.groupby(["task", "model"])[metric]
-    best = average.loc[grouped.idxmax() if higher else grouped.idxmin()].reset_index(drop=True)
+    best = _select_best(average, ["task", "model"], metric)
     best.insert(0, "mode", mode)
+    params_for = {}
+    grids_for = {}
+    asset_best = pd.DataFrame()
+    if mode == "individual" and asset_rows:
+        asset_folds = pd.DataFrame(asset_rows)
+        asset_numeric = [c for c in numeric if c in asset_folds.columns]
+        asset_average = asset_folds.groupby(
+            ["task", "model", "asset", "param_id", "params"], as_index=False
+        )[asset_numeric].mean()
+        asset_best = _select_best(asset_average, ["task", "model", "asset"], metric)
+        asset_best.insert(0, "mode", mode)
+        asset_best.to_csv(out_dir / "asset_params.csv", index=False)
+        asset_folds.insert(0, "mode", mode)
+        asset_folds.to_csv(out_dir / "asset_fold_metrics.csv", index=False)
+        for (task, model_name), part in asset_best.groupby(["task", "model"], sort=False):
+            params_for[(task, model_name)] = {
+                row.asset: _full_params(model_name, json.loads(row.params)) for row in part.itertuples()
+            }
+            grids_for[(task, model_name)] = {
+                row.asset: json.loads(row.params) for row in part.itertuples()
+            }
+            distinct = part["params"].nunique()
+            _log(f"  individual | {task} | {model_name:<7} | {len(part)} 只股票各自选参，"
+                 f"{distinct} 组不同参数")
+        best["params_by_asset"] = [
+            json.dumps(grids_for.get((row.task, row.model), {}), ensure_ascii=False)
+            if row.model != "baseline" else ""
+            for row in best.itertuples()
+        ]
 
-    choices = [{
-        "mode": mode, "task": r.task, "model": r.model,
-        "params": _full_params(r.model, json.loads(r.params)),
-        "grid_params": json.loads(r.params),
-        "selection_metric": metric, "validation_score": float(getattr(r, metric)),
-    } for r in best.itertuples() if r.model != "baseline"]
+    choices = []
+    for row in best.itertuples():
+        if row.model == "baseline":
+            continue
+        choice = {
+            "mode": mode, "task": row.task, "model": row.model,
+            "params": _full_params(row.model, json.loads(row.params)),
+            "grid_params": json.loads(row.params),
+            "selection_metric": metric, "validation_score": float(getattr(row, metric)),
+        }
+        per_asset = params_for.get((row.task, row.model))
+        if per_asset:
+            choice["params_by_asset"] = per_asset
+            choice["grid_params_by_asset"] = grids_for[(row.task, row.model)]
+        choices.append(choice)
 
     predictions = pd.concat(predictions, ignore_index=True)
-    keep = best.loc[best["model"] != "baseline", ["task", "model", "param_id"]]
-    predictions = predictions.merge(keep, on=["task", "model", "param_id"])
+    if mode == "individual" and not asset_best.empty:
+        predictions["asset"] = predictions["asset"].astype(str)
+        keep = asset_best.loc[asset_best["model"] != "baseline", ["task", "model", "asset", "param_id"]]
+        predictions = predictions.merge(keep, on=["task", "model", "asset", "param_id"])
+    else:
+        keep = best.loc[best["model"] != "baseline", ["task", "model", "param_id"]]
+        predictions = predictions.merge(keep, on=["task", "model", "param_id"])
 
     fold_metrics.insert(0, "mode", mode)
     fold_metrics.to_csv(out_dir / "fold_metrics.csv", index=False)
@@ -618,7 +697,7 @@ def run_validation(development, mode):
 
 
 def run_individual(development):
-    """实验一：每只股票分别建模（train_model 在每折内逐股拟合）。"""
+    """实验一：每只股票分别建模，并按该股票自己的验证误差选超参数。"""
     return run_validation(development, mode="individual")
 
 
@@ -634,7 +713,7 @@ def run_normalized_pooled(development):
 
 def _summarize_validation(results):
     """汇总三种方式，并在共同样本上比较：只保留每个 (期限, 折) 里所有方案都有预测的行。"""
-    out_dir = cfg.OUTPUT_DIR / "validate"
+    out_dir = _experiment_dir("validate")
     out_dir.mkdir(parents=True, exist_ok=True)
     results = [r for r in results if r["choices"]]
     if not results:
@@ -666,11 +745,14 @@ def _summarize_validation(results):
     comparison = (comparison.assign(_o=comparison["task"].map(order))
                   .sort_values(["_o", cfg.SELECTION_METRIC], ascending=[True, higher]).drop(columns="_o"))
     comparison.to_csv(out_dir / "comparison.csv", index=False)
-    pd.concat([pd.read_csv(cfg.OUTPUT_DIR / "validate" / r["choices"][0]["mode"] / "summary.csv")
+    pd.concat([pd.read_csv(_experiment_dir("validate", r["choices"][0]["mode"]) / "summary.csv")
                for r in results]).to_csv(out_dir / "summary.csv", index=False)
 
     selected = {
         "created": datetime.now().isoformat(timespec="seconds"),
+        "run_name": cfg.RUN_NAME,
+        "use_quote_features": bool(cfg.USE_QUOTE_FEATURES),
+        "lookback_windows": list(cfg.LOOKBACK_WINDOWS),
         "dataset_path": str(cfg.DATASET_PATH),
         "feature_columns": selected_feature_columns(),
         "categorical_features": list(cfg.CATEGORICAL_FEATURES),
@@ -900,16 +982,75 @@ def _experiment_prediction(train, test, development, test_market, run):
         for asset, asset_train in train.groupby("asset", sort=False):
             asset_test = test.loc[test["asset"] == asset]
             if not asset_test.empty:
-                params = {**run["params"], **overrides.get(asset, {})}
+                params = {**run["params"], **overrides.get(str(asset), {})}
                 prediction.loc[asset_test.index] = _fit_test_model(asset_train, asset_test, run, params)
         return prediction
 
 
+def _clock_minutes(value):
+    """把 HH:MM 转成从 00:00 起的分钟数。"""
+    parts = str(value).strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"时段时间必须是 HH:MM，收到 {value!r}。")
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise ValueError(f"时段时间必须是 HH:MM，收到 {value!r}。") from None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"时段时间必须是 HH:MM，收到 {value!r}。")
+    return hour * 60 + minute
+
+
+def _validated_time_windows():
+    """检查 config.TEST_TIME_OF_DAY。时段左闭右开，彼此不能重叠。"""
+    periods = cfg.TEST_TIME_OF_DAY
+    if not isinstance(periods, list) or not periods:
+        raise ValueError("config.TEST_TIME_OF_DAY 至少要有一个时段。")
+    windows = []
+    seen = set()
+    for item in periods:
+        if not isinstance(item, dict):
+            raise ValueError("TEST_TIME_OF_DAY 的每一项都要包含 name、start 和 end。")
+        name = str(item.get("name", "")).strip()
+        if not name or name in seen:
+            raise ValueError(f"时段名称缺失或重复: {name!r}。")
+        seen.add(name)
+        start = _clock_minutes(item.get("start"))
+        end = _clock_minutes(item.get("end"))
+        if start >= end:
+            raise ValueError(f"时段 {name} 的 start 必须早于 end。")
+        windows.append({"name": name, "start": start, "end": end})
+    ordered = sorted(windows, key=lambda window: (window["start"], window["end"]))
+    previous = ordered[0]
+    for window in ordered[1:]:
+        if window["start"] < previous["end"]:
+            raise ValueError(f"时段 {previous['name']} 和 {window['name']} 有重叠。")
+        previous = window
+    return windows
+
+
+def _time_of_day_labels(timestamps):
+    """按配置把测试集的分钟分到时段。落在所选时段之外的行为缺失，不进入时段指标。"""
+    windows = _validated_time_windows()
+    clock = _local_timestamps(timestamps)
+    minutes = clock.dt.hour * 60 + clock.dt.minute
+    labels = pd.Series(pd.NA, index=timestamps.index, dtype="string")
+    for window in windows:
+        match = (minutes >= window["start"]) & (minutes < window["end"])
+        labels.loc[match] = window["name"]
+    return labels
+
+
 def _score_groups(data):
     yield "overall", "all", data
-    for column in ("asset", "time_of_day", "market_regime"):
+    for column in ("asset", "market_regime"):
+        if column not in data.columns:
+            continue
         for group, subset in data.groupby(column, sort=True):
             yield column, group, subset
+    if "time_of_day" in data.columns:
+        for window in _validated_time_windows():
+            yield "time_of_day", window["name"], data.loc[data["time_of_day"].eq(window["name"])]
 
 
 def _raw_variance(log_rv):
@@ -985,10 +1126,7 @@ def _evaluate_horizon(development, test, runs, regime, split, prediction_file):
         raise ValueError(f"{target}: 开发与测试预测时点之间不足 {gap}。")
 
     frame = rows[cfg.ID_COLUMNS].copy()
-    minutes = _local_timestamps(rows["timestamp"])
-    minute = minutes.dt.hour * 60 + minutes.dt.minute - (9 * 60 + 30)
-    frame["time_of_day"] = pd.cut(minute, [-1, 59, 329, 389],
-                                  labels=["open", "midday", "close"]).astype("string").fillna("unknown")
+    frame["time_of_day"] = _time_of_day_labels(rows["timestamp"])
     frame["market_regime"] = regime.reindex(frame.index)
     frame["y_true"] = rows[cfg.LABEL_COLUMNS[target]].astype(float)
     frame["future_rv"] = rows[f"future_rv_{target}"].astype(float)
@@ -1028,7 +1166,14 @@ def _evaluate_horizon(development, test, runs, regime, split, prediction_file):
         if run.get("high_volatility") is not None:
             _classify_high_volatility(out, train, run)
         for dimension, key, group in _score_groups(out):
-            summary = dict(**meta, task=target, params=json.dumps(run.get("grid_params", run.get("params", {}))),
+            by_asset = run.get("grid_params_by_asset") or {}
+            if dimension == "asset" and str(key) in by_asset:
+                recorded_params = by_asset[str(key)]
+            elif by_asset:
+                recorded_params = by_asset
+            else:
+                recorded_params = run.get("grid_params", run.get("params", {}))
+            summary = dict(**meta, task=target, params=json.dumps(recorded_params),
                            group_by=dimension, group=str(key))
             scored = group.loc[group["in_common_sample"]]
             regression.append(dict(**summary, n_eligible=len(group), **_regression_metrics(scored)))
@@ -1063,11 +1208,14 @@ def _evaluate_horizon(development, test, runs, regime, split, prediction_file):
 def run_final_test(development, test, selected=None, output_dir=None):
     """用完整开发集重训已选实验，并将留出预测和分组指标一次写入。"""
     if selected is None:
-        selected = _read_test_plan(cfg.OUTPUT_DIR / "validate" / "selected_config.json")
+        selected = _read_test_plan(_experiment_dir("validate") / "selected_config.json")
     split = selected["split"]
-    output = Path(output_dir or cfg.OUTPUT_DIR / "test")
+    output = Path(output_dir or _experiment_dir("test"))
     if output.exists():
-        raise FileExistsError(f"输出目录已存在: {output}。请用 --test-output 指定新目录。")
+        raise FileExistsError(
+            f"输出目录已存在: {output}。换一个 config.RUN_NAME，或删除该目录后再测试。"
+        )
+    time_windows = _validated_time_windows()
     available = set(development.columns) & set(test.columns)
     runs = selected.get("experiments")
     _check_test_runs(runs, available)
@@ -1111,6 +1259,14 @@ def run_final_test(development, test, selected=None, output_dir=None):
             columns={"mae_log_rv": "mae", "rmse_log_rv": "rmse"}
         )
         summary.to_csv(staging / "summary.csv", index=False)
+        time_metrics = metrics.loc[metrics["group_by"] == "time_of_day"].copy()
+        time_metrics.to_csv(staging / "time_of_day_metrics.csv", index=False)
+        _log("测试集各时段指标：")
+        show = [column for column in (
+            "target", "mode", "model", "group", "n", "rmse_log_rv", "mae_log_rv",
+            "r2_vs_baseline", "qlike", "spearman",
+        ) if column in time_metrics.columns]
+        print(time_metrics[show].to_string(index=False, float_format="%.4f"))
         if classification:
             pd.DataFrame(classification).to_csv(staging / "classification_metrics.csv", index=False)
             pd.DataFrame(calibration).to_csv(staging / "calibration.csv", index=False)
@@ -1121,6 +1277,7 @@ def run_final_test(development, test, selected=None, output_dir=None):
             "test_end": end.isoformat(),
             "n_development_rows": len(development),
             "n_test_rows": len(test),
+            "time_of_day": time_windows,
             "plan": selected,
         }
         (staging / "run_config.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1133,14 +1290,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=["validate", "test"], default=cfg.RUN_STAGE)
     parser.add_argument("--fake", action="store_true", help="读取 data/processed/fake_dataset.parquet")
-    parser.add_argument("--selected-config", type=Path, help="验证配置，默认 outputs/validate/selected_config.json")
-    parser.add_argument("--test-output", type=Path, help="新的测试输出目录，默认 outputs/test")
+    parser.add_argument("--selected-config", type=Path, help="验证配置，默认 outputs/<RUN_NAME>/validate/selected_config.json")
+    parser.add_argument("--test-output", type=Path, help="测试输出目录，默认 outputs/<RUN_NAME>/test")
     args = parser.parse_args(argv)
     if args.fake:
         cfg.DATASET_PATH = cfg.PROJECT_ROOT / "data" / "processed" / "fake_dataset.parquet"
     started = time.time()
     if args.stage == "test":
-        path = args.selected_config or cfg.OUTPUT_DIR / "validate" / "selected_config.json"
+        path = args.selected_config or _experiment_dir("validate") / "selected_config.json"
         selected = _read_test_plan(path)
         data = load_dataset(final_test=True, assets=selected.get("assets"))
         development, test = reserve_test(data, selected["split"])
