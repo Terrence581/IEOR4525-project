@@ -1,7 +1,13 @@
 """共用数据约定与模型实验配置；特征与标签生成定义见 feature_config.py。"""
 from pathlib import Path
 
-from feature_config import LABEL_COLUMNS
+from feature_config import (
+    ACTIVITY_FEATURE_COLUMNS,
+    CROSS_ASSET_SOURCE_COLUMNS,
+    LABEL_COLUMNS,
+    LIQUIDITY_FEATURE_COLUMNS,
+    PRICE_FEATURE_COLUMNS,
+)
 
 # 路径：原始数据、三张清洗表、特征总表和实验输出。
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -36,7 +42,28 @@ MAX_FILL_MINUTES = 0
 DATA_OUTAGES = [("2021-05-05 11:27", "2021-05-05 11:31")]
 
 # 实验选择：从已生成的总表选列，不影响 features.py 生成哪些特征。
-FEATURE_COLUMNS = []  # 待填写，例如 ["ret_1m", "rv_5m"]。
+# 数据组以后新增的列不会自动进入模型。要使用新列，把列名加进下面某一组，
+# 或直接写进 FEATURE_COLUMNS。只想用少数几列时，把 FEATURE_COLUMNS 改成
+# 例如 ["ret_1m", "rv_5m", "relative_spread"]。
+PRICE_FEATURES = list(PRICE_FEATURE_COLUMNS)
+ACTIVITY_FEATURES = list(ACTIVITY_FEATURE_COLUMNS)
+QUOTE_FEATURES = ["relative_spread"]
+LIQUIDITY_FEATURES = list(LIQUIDITY_FEATURE_COLUMNS)
+CALENDAR_FEATURES = ["minute_from_open", "day_of_week"]
+CROSS_ASSET_FEATURES = [f"market_{column}" for column in CROSS_ASSET_SOURCE_COLUMNS]
+FEATURE_COLUMNS = (
+    PRICE_FEATURES
+    + ACTIVITY_FEATURES
+    + QUOTE_FEATURES
+    + LIQUIDITY_FEATURES
+    + CALENDAR_FEATURES
+    + CROSS_ASSET_FEATURES
+)
+# 从 FEATURE_COLUMNS 中去掉个别列，不必重写上面的列表。
+FEATURE_EXCLUDE = []
+# 这些列按类别做 one-hot，不再当作连续数值。新增类别列时把列名加到这里。
+CATEGORICAL_FEATURES = ["day_of_week"]
+
 # TARGETS 使用期限简称，对应总表中的实际标签列：
 TARGETS = ["5m", "15m", "30m"]  # 本次训练选择的标签。
 # "5m" → "y_log_rv_5m"；"15m" → "y_log_rv_15m"；"30m" → "y_log_rv_30m"。
@@ -47,8 +74,35 @@ EXPERIMENTS = ["individual", "pooled", "normalized_pooled"]
 # 运行阶段：先验证选方案，确定并保存配置后再运行 "test"。
 RUN_STAGE = "validate"
 
-# 训练设置：训练组补充。
-SPLIT_CONFIG = {}  # 最终测试期、时间验证折、间隔及标签跨界规则。
-PARAM_GRIDS = {}  # 各模型的候选参数。
-PREPROCESS_CONFIG = {}  # 模型训练时的缺失填补、标准化等设置。
-SELECTION_METRIC = None  # 验证阶段选择方案使用的指标。
+# 未传入 params 时使用的默认参数。这不是调参结果；验证组在每一折里另选参数，
+# 再把选定的字典传给 train_model(..., params=...)。
+MODEL_PARAMS = {
+    "ridge": {"alpha": 1.0},
+    "lasso": {"alpha": 1e-3, "max_iter": 20000},
+    "xgboost": {
+        "n_estimators": 200,
+        "max_depth": 4,
+        "learning_rate": 0.08,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "min_child_weight": 20,
+        "reg_lambda": 1.0,
+        "objective": "reg:squarederror",
+        "tree_method": "hist",
+        "n_jobs": -1,
+        "random_state": 42,
+        "verbosity": 0,
+    },
+}
+# 线性模型不能接受 NaN，用训练集的中位数填补后再标准化。
+# XGBoost 保留 NaN。normalized_pooled 按股票标准化，不再做第二次整体标准化。
+PREPROCESS_CONFIG = {
+    "impute_strategy": "median",
+    "scale_linear_models": True,
+}
+
+# 验证组补充：最终测试期、时间验证折、间隔及标签跨界规则。
+SPLIT_CONFIG = {}
+# 验证组补充：各模型的候选参数网格，以及用哪个指标选参数。
+PARAM_GRIDS = {}
+SELECTION_METRIC = None
