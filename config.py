@@ -101,8 +101,21 @@ PREPROCESS_CONFIG = {
     "scale_linear_models": True,
 }
 
-# 验证组补充：最终测试期、时间验证折、间隔及标签跨界规则。
-SPLIT_CONFIG = {}
-# 验证组补充：各模型的候选参数网格，以及用哪个指标选参数。
-PARAM_GRIDS = {}
-SELECTION_METRIC = None
+SPLIT_CONFIG = {
+    "dev_start": "2021-01-01",
+    "test_start": "2021-07-01",   # 含
+    "test_end": "2021-08-01",     # 不含；删掉这一行则 test 包含 7 月 1 日之后的全部数据
+    "val_months": ["2021-03", "2021-04", "2021-05", "2021-06"],
+    "gap_minutes": None,
+}
+# 验证组：各模型的候选参数。只写要搜索的参数，其余沿用 MODEL_PARAMS。
+PARAM_GRIDS = {
+    "ridge": [{"alpha": a} for a in [0.1, 1.0, 10.0, 100.0]],
+    "lasso": [{"alpha": a} for a in [1e-4, 1e-3, 1e-2]],
+    "xgboost": [
+        {"max_depth": 4, "learning_rate": 0.08, "n_estimators": 200},
+        {"max_depth": 6, "learning_rate": 0.05, "n_estimators": 400},
+    ],
+}
+# 用各折验证集平均 RMSE（log RV 尺度）选参数，越小越好。
+SELECTION_METRIC = "rmse"
