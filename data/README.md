@@ -1,133 +1,352 @@
-# 建模数据字典
+# Forecasting Intraday Volatility — Reproducibility Guide
 
-本文对应当前 `src/features.py` 和 `feature_config.py`：**63 个特征 + 9 个标签相关字段 + 2 个主键，共 74 列**。这些是总表提供的列；训练可选择其中一部分，不必全部使用。新增 9 列需重新运行 `python -m src.features` 才会写入总表。
+IEOR 4500/4525 group project. We forecast realized volatility (RV) over the next
+H ∈ {5, 15, 30} minutes for 17 assets, using one-minute Bloomberg trade, bid and ask
+bars. The models are Ridge, Lasso and XGBoost, each trained under three pipelines
+(individual, pooled, normalized pooled). Historical volatility is the benchmark.
 
-## 文件与行结构
+This document covers:
 
-- `raw/`：原始 CSV。
-- `clean/trades.parquet`、`clean/bids.parquet`、`clean/asks.parquet`：三张清洗表。
-- `processed/dataset.parquet`：features 生成的建模总表。
+1. how to regenerate every number in the report from the raw data (§1–§5);
+2. the exact definition of every column in the modeling dataset (§6).
 
-总表为 long format，每行是一只股票的一个分钟，按 `asset`、`timestamp` 排序，以 Trade 的分钟网格为准。缺失特征不会导致整行被删除。
+---
 
-| 字段 | 类型 | 含义 |
-|---|---|---|
-| `asset` | 股票标识 | 股票代码，不自动作为数值特征 |
-| `timestamp` | datetime | 纽约当地时间，标记分钟起点；例如 09:30 行的完整特征在 09:31 才可用 |
-| 特征及 RV/log label | 数值 | 可为 NaN；收益率和相对比例使用小数，不乘 100 |
-| `valid_5m`、`valid_15m`、`valid_30m` | bool | 对应期限的标签是否有效 |
+## 1. Repository layout
 
-输入约定：每只股票每分钟唯一，缺失分钟保留行；三张表的时间口径一致。正常完整交易日为 09:30–15:59。所有日内窗口均包含当前分钟并且不跨日；同时段成交量标准化单独回望此前交易日。
+```text
+IEOR4525-project/
+├── config.py            # Experiment settings: paths, feature sets, split, models, grids
+├── feature_config.py    # Feature-construction parameters (windows, ε, z-score look-back)
+├── main.py              # Validation and final-test driver
+├── requirements.txt
+├── src/
+│   ├── preprocess.py    # Raw CSV → cleaned trade / bid / ask minute tables
+│   ├── features.py      # Clean tables → 63 features + aligned labels
+│   ├── models.py        # Ridge / Lasso / XGBoost constructors
+│   └── evaluation.py    # Metrics: RMSE, MAE, R² vs. baseline, QLIKE, Spearman
+├── check_*.py           # Optional data-quality checks
+├── data/                # Not tracked by git
+│   ├── raw/             # 17 Bloomberg CSV files
+│   ├── clean/           # trades.parquet, bids.parquet, asks.parquet
+│   └── processed/       # dataset.parquet
+└── outputs/             # Not tracked by git; all results are written here
+```
 
-## 价格使用规则
+## 2. Environment
 
-- **Return、RV 和 label**：内部使用同日最后成交价。原始 close 的 NaN 按已确认无成交处理，向前填充不限分钟数；当天首次有效成交前仍为空，不跨日、不修改输入表。
-- 无成交分钟收益为零；恢复成交时计入相对最后成交价的变化。非正或无穷的 close 在该位置仍视为无效。
-- **Range、distance**：仍用清洗表中的原始 high、low、close，不使用上述内部前填价格。
-- RV 为“一分钟对数收益率的平方和再开根号”，不除以窗口长度，不年化。计算 H 个收益率通常需要 H+1 个分钟价格。
+- Python 3.10 or newer (the team ran the code on Windows and macOS).
+- From the repository root:
 
-## 特征一览
+```bash
+pip install -r requirements.txt
+```
 
-下表列名均为总表的实际列名。窗口单位为分钟，除非另行说明。
+Dependencies: numpy, pandas, pyarrow, scikit-learn, tqdm, xgboost.
 
-### 1. Price / Volatility：19 列
+XGBoost uses `random_state = 42` and `tree_method = "hist"`. Ridge and Lasso are
+deterministic. Re-running on the same data should reproduce the reported metrics up to
+floating-point differences across platforms and library versions.
 
-| 指标 | 实际列名 | 窗口 | 计算与缺失处理 |
-|---|---|---|---|
-| 对数收益率 | `ret_1m`、`ret_5m`、`ret_15m`、`ret_30m` | 1 / 5 / 15 / 30 | 当前与 H 分钟前最后成交价的对数比；只要求两个端点有效，端点缺失或历史不足为 NaN |
-| 已实现波动率 | `rv_1m`、`rv_5m`、`rv_15m`、`rv_30m` | 1 / 5 / 15 / 30 | 前填后 H 个一分钟收益率的平方和开根号；仍缺收益率或历史不足为 NaN，有效零值保留 |
-| 相对价格范围 | `range_5m`、`range_15m`、`range_30m` | 5 / 15 / 30 | （窗口最高 high − 最低 low）/ 当前原始 close |
-| 距最高价 | `dist_high_5m`、`dist_high_15m`、`dist_high_30m` | 5 / 15 / 30 | （窗口最高 high − 当前原始 close）/ 当前原始 close |
-| 距最低价 | `dist_low_5m`、`dist_low_15m`、`dist_low_30m` | 5 / 15 / 30 | （当前原始 close − 窗口最低 low）/ 当前原始 close |
-| 波动强度比 | `rv_intensity_ratio_5_30`、`rv_intensity_ratio_15_30` | 5/30、15/30 | 短期 RV/√短窗口，再除以长期 RV/√长窗口；任一 RV 缺失或分母为零则 NaN |
+## 3. Data
 
-Range / distance：窗口内极值跳过 NaN，但要求已经经过 H 个分钟区间；所需极值全缺失、当前 close 无效或日初窗口长度不足时为 NaN。
+Raw input: 17 Bloomberg one-minute CSV files, one per asset:
 
-### 2. Trading Activity：24 列
+ABR, AMZN, ASML, BA, COIN, GS, NET, NFLX, NIO, NKE, NVDA, TGP, TSLA, UAL, UBS, USX, ZNGA.
 
-| 指标 | 实际列名 | 窗口 | 计算与缺失处理 |
-|---|---|---|---|
-| 当前成交活动 | `trade_volume`、`trade_value`、`trade_ticks` | 当前分钟 | 成交量、成交金额、成交笔数；保持清洗表原值及单位，零有效，NaN 不在 features 层补零 |
-| 成交量合计 | `volume_sum_5m`、`volume_sum_15m`、`volume_sum_30m` | 5 / 15 / 30 | 窗口内 volume 求和 |
-| 平均成交量 | `volume_mean_5m`、`volume_mean_15m`、`volume_mean_30m` | 5 / 15 / 30 | 窗口内 volume 均值 |
-| 成交金额合计 | `value_sum_5m`、`value_sum_15m`、`value_sum_30m` | 5 / 15 / 30 | 窗口内 value 求和 |
-| 平均成交金额 | `value_mean_5m`、`value_mean_15m`、`value_mean_30m` | 5 / 15 / 30 | 窗口内 value 均值 |
-| 成交笔数合计 | `ticks_sum_5m`、`ticks_sum_15m`、`ticks_sum_30m` | 5 / 15 / 30 | 窗口内 ticks 求和 |
-| 平均成交笔数 | `ticks_mean_5m`、`ticks_mean_15m`、`ticks_mean_30m` | 5 / 15 / 30 | 窗口内 ticks 均值 |
-| 成交量比值 | `volume_ratio_5_30`、`volume_ratio_15_30` | 5/30、15/30 | 短窗口平均成交量 / 长窗口平均成交量；任一均值缺失或分母为零则 NaN |
-| 同时段成交量标准化 | `volume_tod_zscore` | 此前交易日的同一分钟 | （当前 volume − 历史均值）/ 历史标准差；具体规则见下 |
+Each file contains trade, bid and ask blocks with open, high, low, close, value, volume
+and ticks. The data are **not committed to git** (`.gitignore` excludes `data/` and
+`outputs/`). Get the files from the team's shared drive and put them in `data/raw/`.
 
-Sum / mean 要求完整 H 行且该列无 NaN；任一缺失或日初窗口不足则 NaN。零正常参与统计。
+| Convention | Value |
+| --- | --- |
+| Time zone | America/New_York |
+| Session | Regular hours 09:30–15:59, 390 one-minute bars per full day |
+| Bar timestamp | Start of the minute: the 09:30 row is complete only at 09:31 |
+| Primary key | `(asset, timestamp)`, long format, sorted by both columns |
+| Known outage | 2021-05-05 11:27–11:31 (`DATA_OUTAGES` in `config.py`) |
+| Price forward-fill in cleaning | Disabled (`MAX_FILL_MINUTES = 0`) |
 
-`volume_tod_zscore` 当前回望此前 **20 个交易日**，至少需要 **5 个有效值**；参数在 `feature_config.py` 中，尚未通过实验选定。不包含当天，历史 NaN 跳过、零参与，标准差使用 `ddof=0`。当前值缺失、历史样本不足或标准差为零时为 NaN。它使用随时间更新的历史数据，不是全样本或训练集整体的标准化。默认交易日来自输入表的日期并集，清洗表需保留交易日，不能通过删除缺失日压缩回望窗口。
+COIN listed on 2021-04-14 and has no rows before that date (see §7).
 
-### 3. Quote / Liquidity：1 列
+## 4. Step-by-step reproduction
 
-| 实际列名 | 含义 | 缺失处理 |
-|---|---|---|
-| `relative_spread` | （ask close − bid close）/ 两者中间价 | 按 asset、timestamp 对齐；任一侧缺失或中间价为零则 NaN；不额外前填报价 |
+Run every command **from the repository root**.
 
-### 新增滚动流动性特征：9 列
+### Step 1 — Clean the raw data
 
-原有 54 个特征及标签定义保持不变。以下列放在原有 `relative_spread` 之后、日历特征之前；9 个标签相关字段仍位于总表末尾。窗口由 `feature_config.py` 的 `LIQUIDITY_WINDOWS = (5, 15, 30)` 配置；训练可选单窗口或同时使用多个窗口。
+```bash
+python -m src.preprocess
+```
 
-| 指标 | 实际列名 | 计算与缺失处理 |
-|---|---|---|
-| 平均相对价差 | `spread_mean_5m`、`spread_mean_15m`、`spread_mean_30m` | 最近 H 分钟有效相对价差的均值；至少 1 个有效报价，否则 NaN |
-| 相对价差标准差 | `spread_std_5m`、`spread_std_15m`、`spread_std_30m` | 最近 H 分钟有效相对价差的标准差，`ddof=0`；至少 2 个有效报价，否则 NaN；有效价差恒定时为 0 |
-| 有成交分钟比例 | `trade_minute_ratio_5m`、`trade_minute_ratio_15m`、`trade_minute_ratio_30m` | 最近 H 分钟中 Trade ticks > 0 的分钟数 / H；范围 [0, 1]，不是平均成交笔数 |
+This splits each file into trade, bid and ask blocks, standardizes the timestamps,
+removes duplicate bars, keeps 09:30–15:59 on a complete minute grid and flags missing
+bars. It writes `data/clean/trades.parquet`, `bids.parquet` and `asks.parquet`. The
+three tables have identical `(asset, timestamp)` rows and 9 columns each: `asset`,
+`timestamp`, `open`, `high`, `low`, `close`, `value`, `volume`, `ticks`.
 
-- 全部窗口包含当前已结束分钟，按资产、交易日分别计算，不跨日；日初不足完整 H 分钟时为 NaN。输入沿用清洗层的连续分钟网格约定。
-- **新增价差统计**只接受有限、正数且 bid close ≤ ask close 的双边报价；Bid = Ask 的零价差有效，倒挂、缺失和非正报价不参与统计。不前填报价，也不把缺报价设成零价差。
-- 该过滤仅在新增函数内部执行，**原有 `relative_spread` 的计算不变**，因此其倒挂值仍保留。两者缺失口径不同是有意保留兼容性。
-- 均值与标准差跳过窗口内无效报价，但窗口长度始终为 H 个分钟，不向更早历史凑够 H 个报价。有效报价较少时统计较不稳定，解释结果时需结合报价覆盖度。
-- 成交比例保留清洗层既定口径：填成 0 的 ticks 计作无成交，完整窗口全无成交时比例为 0。输入 ticks 若仍有 NaN、无穷或负数，该窗口的成交比例为 NaN，不把异常当零；不区分数据中断与真实无成交。
-- 例如 ticks 为 `[0, 2, 0, 100, 0]`，5 分钟成交比例为 2/5 = 0.4，而非 102/5。
-- 新增函数不修改输入表，不截尾、不做 log 变换或标准化；模型所需填补与变换仍仅在训练折拟合。
+Optional checks (results go to `outputs/data_checks/`):
 
-### 4. Calendar：2 列
+```bash
+python check_missing.py     # missing-bar diagnosis
+python check_fill.py        # fill summary
+python check_bid_ask.py     # bid > ask diagnostics
+```
 
-| 实际列名 | 含义 | 缺失处理 |
-|---|---|---|
-| `minute_from_open` | 从 09:30 起经过的分钟数，09:30 为 0，正常完整交易日 15:59 为 389 | 只依赖有效时间，不受价格缺失影响 |
-| `day_of_week` | 星期一为 0，依次至星期五为 4 | 同上；编码或其他变换由训练阶段决定 |
+### Step 2 — Build features and labels
 
-### 5. Cross-Asset：8 列
+```bash
+python -m src.features
+```
 
-| 指标 | 实际列名 | 窗口 |
-|---|---|---|
-| 其他股票平均收益率 | `market_ret_1m`、`market_ret_5m`、`market_ret_15m`、`market_ret_30m` | 1 / 5 / 15 / 30 |
-| 其他股票平均 RV | `market_rv_1m`、`market_rv_5m`、`market_rv_15m`、`market_rv_30m` | 1 / 5 / 15 / 30 |
+This writes `data/processed/dataset.parquet`, which has **74 columns**: 2 keys, 63
+features and 9 label-related fields (§6). Missing features stay NaN. No imputation,
+scaling or row deletion is done at this stage.
 
-同一 timestamp，对其他股票的对应历史特征取等权均值，排除自身。每列分别跳过 NaN、保留零；没有其他有效股票时为 NaN。自身缺失不妨碍使用其他股票。这些特征基于生成总表时的股票集合，之后训练筛选单只股票不会重新计算它们。
+| Sample | Period | Rows |
+| --- | --- | ---: |
+| Development | 2021-01-04 – 2021-06-11 | 657,930 |
+| Test | 2021-06-14 – 2021-07-13 (21 sessions) | 139,230 |
 
-## 标签与辅助字段：9 列，不属于 feature
+### Step 3 — Validation (hyperparameter selection)
 
-| 任务简称 | 实际训练标签 | 原尺度 RV（供评价等使用） | 有效性标记 |
-|---|---|---|---|
+```bash
+python main.py --stage validate
+```
+
+- **Folds.** Expanding-window validation with three folds, which validate on March,
+  April and May 2021.
+- **Gap.** A training row at time t is kept only if t + H < t₀, so no training label
+  overlaps the validation window.
+- **Preprocessing**, fitted on each fold's training rows only:
+  - Linear models use median imputation and then standardization.
+  - XGBoost keeps NaN.
+  - The normalized-pooled pipeline adds per-asset standardization and an asset one-hot.
+  - `day_of_week` is one-hot encoded.
+- **Selection.** Hyperparameters are chosen by mean validation RMSE (log-RV scale) over
+  the grids in `PARAM_GRIDS`. The individual pipeline selects them per asset.
+- **Output.** Results go to `outputs/<RUN_NAME>/validate/`: `fold_metrics.csv`,
+  `summary.csv`, `comparison.csv`, `predictions.csv.gz` and `selected_config.json`.
+
+The test period is never passed to the validation code.
+
+### Step 4 — Final test
+
+```bash
+python main.py --stage test
+```
+
+This reads `selected_config.json`, refits on the full development sample, predicts the
+test month and writes to `outputs/<RUN_NAME>/test/`: `metrics.csv`, `summary.csv`,
+`time_of_day_metrics.csv`, `predictions.csv.gz` and `run_config.json`.
+
+If the test directory already exists, the command stops with `FileExistsError` so that
+results are never overwritten. To re-run, rename the old folder or pass
+`--test-output <dir>`.
+
+| Flag | Meaning |
+| --- | --- |
+| `--stage validate\|test` | Stage to run (default: `RUN_STAGE` in `config.py`) |
+| `--selected-config PATH` | Use a specific validation result for the test stage |
+| `--test-output DIR` | Write test results to another folder |
+| `--fake` | Use `data/processed/fake_dataset.parquet` (smoke test only) |
+
+## 5. Reproducing each experiment in the report
+
+Change only these settings in `config.py`: `RUN_NAME`, `EXPERIMENTS`, `MODELS`,
+`USE_QUOTE_FEATURES` and `LOOKBACK_WINDOWS`. Do **not** change `feature_config.py`,
+`src/features.py`, `SPLIT_CONFIG`, `PARAM_GRIDS`, `ASSETS`, `TARGETS` or
+`MODEL_PARAMS`. Each run writes to its own folder, `outputs/<RUN_NAME>/`.
+
+### 5.1 Main comparison: models × pipelines vs. historical volatility
+
+```python
+RUN_NAME = "baseline"
+USE_QUOTE_FEATURES = True
+LOOKBACK_WINDOWS = (1, 5, 15, 30)
+MODELS = ["ridge", "lasso", "xgboost"]
+EXPERIMENTS = ["individual", "pooled", "normalized_pooled"]
+```
+
+```bash
+python main.py --stage validate
+python main.py --stage test
+```
+
+The results in `outputs/baseline/test/` give the overall, per-asset and time-of-day
+metrics.
+
+### 5.2 Estimation-window experiment (Section 4.2, Table 8)
+
+This experiment compares 1-, 5-, 15- and 30-minute look-back feature sets with the
+all-predictor model (`window_all`), using the normalized-pooled pipeline. It was run
+with `run_part2.py`.
+
+> ⚠️ `run_part2.py` is not yet in this repository. Its author should commit it and add
+> the run command here.
+
+The outputs are in `outputs/part2/`. `design.json` records SHA-256 hashes of the dataset
+and of every source file used.
+
+### 5.3 Bid–ask ablation (Section 4.3, Table 9; Appendix B.2)
+
+This experiment asks whether bid–ask and quote-activity variables add value beyond
+trade data. It removes the 10 quote/liquidity predictors: `relative_spread`,
+`spread_mean_{5,15,30}m`, `spread_std_{5,15,30}m` and `trade_minute_ratio_{5,15,30}m`.
+
+```python
+RUN_NAME = "no_quote"
+USE_QUOTE_FEATURES = False
+LOOKBACK_WINDOWS = (1, 5, 15, 30)
+MODELS = ["ridge", "lasso", "xgboost"]
+EXPERIMENTS = ["normalized_pooled"]
+```
+
+```bash
+python main.py --stage validate
+python main.py --stage test
+```
+
+The comparison "with quote" model is `window_all` from §5.2, evaluated on the same
+common sample (n = 135,621 / 128,481 / 117,771 for 5 / 15 / 30 minutes).
+
+```
+improvement = (RMSE_without − RMSE_with) / RMSE_without × 100%
+```
+
+**After an ablation run, restore the §5.1 settings before committing `config.py`.**
+
+---
+
+## 6. Data dictionary (`data/processed/dataset.parquet`)
+
+**74 columns = 2 keys + 63 features + 9 label-related fields.** Rows are one asset ×
+one minute, on the trade minute grid. A missing feature never removes a row.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `asset` | string | Ticker. Not used as a numeric feature (one-hot only in the normalized-pooled pipeline) |
+| `timestamp` | datetime | New York time, start of the minute |
+| Features, RV and log labels | float | May be NaN. Returns and ratios are decimals, not percentages |
+| `valid_5m`, `valid_15m`, `valid_30m` | bool | Whether the label for that horizon is valid |
+
+### 6.1 General rules
+
+- Every intraday window **includes the current minute and never crosses days**. If a
+  window is shorter than H minutes at the start of the day, the feature is NaN.
+- **Prices for returns, RV and labels** use the last trade price of the same day. A NaN
+  close is treated as "no trade" and forward-filled without a limit, but never across
+  days. The input table is not modified. Before the first valid trade of the day the
+  price stays NaN. A minute with no trade has a zero return. Non-positive or infinite
+  closes are invalid.
+- **Range and distance features** use the raw high, low and close from the clean table,
+  not the forward-filled price.
+- **RV** is the square root of the sum of squared one-minute log returns. It is not
+  divided by window length and not annualized. H returns need H + 1 prices.
+
+### 6.2 Price / volatility — 19 columns
+
+| Feature | Columns | Definition |
+| --- | --- | --- |
+| Log return | `ret_1m`, `ret_5m`, `ret_15m`, `ret_30m` | Log of the current last-trade price over the price H minutes earlier. Only the two endpoints must be valid |
+| Realized volatility | `rv_1m`, `rv_5m`, `rv_15m`, `rv_30m` | √Σ of the H one-minute squared log returns. Valid zeros are kept |
+| Relative range | `range_5m`, `range_15m`, `range_30m` | (window max high − window min low) / current raw close |
+| Distance to high | `dist_high_5m`, `dist_high_15m`, `dist_high_30m` | (window max high − current close) / current close |
+| Distance to low | `dist_low_5m`, `dist_low_15m`, `dist_low_30m` | (current close − window min low) / current close |
+| RV intensity ratio | `rv_intensity_ratio_5_30`, `rv_intensity_ratio_15_30` | (short RV / √short window) ÷ (long RV / √long window). NaN if either RV is missing or the denominator is zero |
+
+Window extremes skip NaN, but H minutes must have elapsed. A range or distance feature
+is NaN if all extremes are missing or the current close is invalid.
+
+### 6.3 Trading activity — 24 columns
+
+| Feature | Columns | Definition |
+| --- | --- | --- |
+| Current activity | `trade_volume`, `trade_value`, `trade_ticks` | Volume, dollar value and number of trades in the current minute, as in the clean table |
+| Volume sum / mean | `volume_sum_{5,15,30}m`, `volume_mean_{5,15,30}m` | Sum / mean of volume over the window |
+| Value sum / mean | `value_sum_{5,15,30}m`, `value_mean_{5,15,30}m` | Sum / mean of dollar value over the window |
+| Ticks sum / mean | `ticks_sum_{5,15,30}m`, `ticks_mean_{5,15,30}m` | Sum / mean of trade count over the window |
+| Volume ratio | `volume_ratio_5_30`, `volume_ratio_15_30` | Short-window mean volume / long-window mean volume |
+| Time-of-day volume z-score | `volume_tod_zscore` | (current volume − mean) / std of volume at the same minute over previous trading days |
+
+- Sums and means require all H rows to be non-NaN. Zeros count normally.
+- `volume_tod_zscore` looks back **20 previous trading days** and needs at least **5
+  valid values** (set in `feature_config.py`). It excludes the current day, skips NaN,
+  keeps zeros and uses `ddof = 0`. It is NaN if the current value is missing, the history
+  is too short or the std is zero. This is a rolling, past-only standardization, not a
+  full-sample one.
+
+### 6.4 Quote / liquidity — 10 columns
+
+These are the 10 columns removed when `USE_QUOTE_FEATURES = False`.
+
+| Feature | Columns | Definition |
+| --- | --- | --- |
+| Relative spread | `relative_spread` | (ask close − bid close) / mid-price. NaN if either side is missing or the mid is zero. Quotes are not forward-filled |
+| Mean relative spread | `spread_mean_5m`, `spread_mean_15m`, `spread_mean_30m` | Mean of valid relative spreads over the last H minutes. Needs ≥ 1 valid quote |
+| Relative spread std | `spread_std_5m`, `spread_std_15m`, `spread_std_30m` | Std (`ddof = 0`) of valid relative spreads over the last H minutes. Needs ≥ 2 valid quotes. Zero if the spread is constant |
+| Traded-minute ratio | `trade_minute_ratio_5m`, `trade_minute_ratio_15m`, `trade_minute_ratio_30m` | Minutes with trade ticks > 0 in the last H minutes, divided by H. Lies in [0, 1] |
+
+- The rolling spread statistics accept only finite, positive quotes with
+  bid close ≤ ask close. A zero spread (bid = ask) is valid. Crossed, missing and
+  non-positive quotes are skipped. The window is still H calendar minutes; it never
+  reaches further back to collect H quotes. When few quotes are valid, the statistics
+  are less stable.
+- The plain `relative_spread` does **not** apply this filter, so crossed quotes keep
+  their value there. This difference is intentional, for backward compatibility.
+- Traded-minute ratio example: ticks `[0, 2, 0, 100, 0]` give 2/5 = 0.4, not 102/5.
+  Zero-filled ticks count as "no trade". If the ticks contain NaN, infinite or negative
+  values, the ratio is NaN.
+- `trade_minute_ratio` is computed from trades, but `config.py` groups it with the
+  liquidity features, so the bid–ask ablation drops it too.
+
+### 6.5 Calendar — 2 columns
+
+| Column | Definition |
+| --- | --- |
+| `minute_from_open` | Minutes since 09:30: 0 at 09:30 and 389 at 15:59 |
+| `day_of_week` | 0 = Monday … 4 = Friday. One-hot encoded during training |
+
+### 6.6 Cross-asset — 8 columns
+
+| Feature | Columns |
+| --- | --- |
+| Average return of the other assets | `market_ret_1m`, `market_ret_5m`, `market_ret_15m`, `market_ret_30m` |
+| Average RV of the other assets | `market_rv_1m`, `market_rv_5m`, `market_rv_15m`, `market_rv_30m` |
+
+Each column is the equal-weighted mean of the corresponding feature across the **other**
+assets at the same timestamp; the asset itself is excluded. NaN values are skipped and
+zeros kept. The value is NaN if no other asset is valid. These columns are computed for
+the full 17-asset universe and are not recomputed if training uses fewer assets.
+
+### 6.7 Labels and auxiliary fields — 9 columns (not features)
+
+| Task | Training label | RV on the original scale | Validity flag |
+| --- | --- | --- | --- |
 | `5m` | `y_log_rv_5m` | `future_rv_5m` | `valid_5m` |
 | `15m` | `y_log_rv_15m` | `future_rv_15m` | `valid_15m` |
 | `30m` | `y_log_rv_30m` | `future_rv_30m` | `valid_30m` |
 
-- 当前 t 行的未来 RV：同日下一分钟至第 H 分钟，即 `r[t+1]` 到 `r[t+H]` 的平方和开根号。标签已经对齐，训练不要再次 shift。
-- 使用与历史 return/RV 相同的最后成交价序列。未来窗口时间不足，或前填后仍无法得到完整 H 个收益率，则 RV 和 log label 为 NaN、valid 为 False。
-- 已有有效起始价格且未来完整窗口内无成交时，RV 为零、valid 为 True。
-- Log label 为 `log(future_rv + 1e-8)`；反变换为 `exp(y) - 1e-8`。零 RV 是有效标签。
-- 总表始终生成全部三个期限，训练选择不改变生成内容。
+- The label on row t uses the same-day returns r[t+1] … r[t+H]. **Labels are already
+  aligned, so do not shift them again.**
+- If the remaining day is shorter than H, or H valid returns cannot be formed after
+  forward-filling, the RV and log label are NaN and `valid` is False.
+- If the starting price is valid and no trade occurs in the whole future window, RV is
+  0 and `valid` is True.
+- `y_log_rv = log(future_rv + 1e-8)`. Inverse: `exp(y) − 1e-8`.
+- Validity is horizon-specific. Never call `dropna()` on the whole table.
 
-## 训练时怎么选
+---
 
-在根目录 `config.py` 中设置，例如：
+## 7. Notes and caveats
 
-```python
-FEATURE_COLUMNS = ["ret_5m", "rv_5m", "trade_volume", "relative_spread"]
-TARGETS = ["5m"]
-```
-
-训练循环可以通过 `cfg.LABEL_COLUMNS[target]` 将 `"5m"` 转为实际列名 `"y_log_rv_5m"`，并使用对应的 `valid_5m` 筛选有效标签，或者怎么方便怎么改config就好了。当前训练主流程仍是待补充的骨架。
-
-
-- 某一期限标签无效，不意味着其他期限也无效；不要对整张表统一 `dropna()`。
-- 特征缺失的填补、模型标准化和编码由训练阶段处理，统计量只在当前训练折拟合。
-
-生成参数见根目录 `feature_config.py`，计算实现见 `src/features.py`。从项目根目录执行 `python -m src.features` 可读取三张 clean 表并保存总表。
+- **COIN.** COIN has no training rows in the April validation fold, so the individual
+  pipeline cannot predict it there. Cross-pipeline comparisons use the common sample of
+  rows that every pipeline predicts.
+- **Time-of-day buckets** (`TEST_TIME_OF_DAY`) affect grouped test metrics only:
+  opening 09:30–11:30, midday 11:30–14:00, closing 14:00–16:00.
+- **Run records.** Each `run_config.json` records the dataset path, split dates, row
+  counts and selected parameters, so a re-run can be checked against this document.
+- **Runtime.** The full `baseline` validation is the slowest run, because individual
+  models are fitted for every asset × fold × grid point. Keep the computer from
+  sleeping while it runs.
