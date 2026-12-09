@@ -1,10 +1,11 @@
-"""检查 Step 4c（填充缺失分钟）。在仓库根目录运行：
+"""Check the Step 4c fill of missing minutes.
+
+Run from the project root, after python -m src.preprocess:
 
     python check_fill.py
 
-读取 data/clean 中的三张表（要先运行 python -m src.preprocess），
-按资产和数据块打印缺失分钟的处理情况，并把这张表存为
-outputs/data_checks/fill_summary.csv。
+Reads the three tables in data/clean, prints how missing minutes were treated
+by asset and block, and saves outputs/data_checks/fill_summary.csv.
 """
 
 import logging

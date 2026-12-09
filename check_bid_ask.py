@@ -1,9 +1,11 @@
-"""运行 Step 5：检查 bid 是否系统性地高于 ask。在仓库根目录运行：
+"""Step 5: check whether bid is systematically above ask.
+
+Run from the project root, after python -m src.preprocess:
 
     python check_bid_ask.py
 
-读取 data/clean 中的 bid、ask 两张表（要先运行 python -m src.preprocess），
-打印每个资产的统计表，并存为 outputs/data_checks/bid_ask_check.csv。
+Reads the bid and ask tables in data/clean, prints one row per asset, and
+saves outputs/data_checks/bid_ask_check.csv.
 """
 
 import logging

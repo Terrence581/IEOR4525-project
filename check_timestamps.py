@@ -1,3 +1,10 @@
+"""Report timestamp spellings and bar-time checks for every raw CSV.
+
+Run from the project root:
+
+    python check_timestamps.py
+"""
+
 import logging
 
 import pandas as pd
@@ -8,7 +15,7 @@ from src import preprocess
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 pd.set_option("display.width", 200)
 
-# 1. 有哪些时间戳写法（解析之前）
+# 1. Which timestamp spellings appear, before parsing.
 for path in sorted(RAW_DIR.glob("*.csv")):
     raw = pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
     for col in [0, 9, 18]:
@@ -17,7 +24,7 @@ for path in sorted(RAW_DIR.glob("*.csv")):
         shapes = preprocess.describeTimeFormats(dateText)
         print(path.stem, raw.iat[0, col + 1], shapes.to_dict())
 
-# 2. 全部解析，再检查
+# 2. Parse every file, then check the timestamps.
 summaries = []
 for path in sorted(RAW_DIR.glob("*.csv")):
     blocks = preprocess.readBlocks(path)

@@ -1,6 +1,8 @@
-"""在所有原始文件上检查 Step 3（交易时段 + 合并）。在仓库根目录运行：
+"""Check Step 3 (regular hours and the three-block merge) on every raw file.
 
-python check_merge.py
+Run from the project root:
+
+    python check_merge.py
 """
 
 import logging
@@ -23,7 +25,7 @@ summary = pd.DataFrame(results)
 print(summary.to_string())
 print("total rows:", summary["rows"].sum())
 
-# 看一个资产合并后的表
+# Show one asset's merged table.
 example = preprocess.mergeBlocks(preprocess.readBlocks(cfg.RAW_DIR / "TSLA.csv"))
 print(example.columns.tolist())
 print(example.head(3).to_string())

@@ -1,4 +1,9 @@
-"""共用数据约定与模型实验配置；特征与标签生成定义见 feature_config.py。"""
+"""Shared data conventions and experiment settings.
+
+Feature and label construction is defined in feature_config.py. The switches
+below choose which of those columns enter a model. They do not change the
+columns written by src/features.py.
+"""
 from pathlib import Path
 
 from feature_config import (
@@ -9,57 +14,66 @@ from feature_config import (
     PRICE_FEATURE_COLUMNS,
 )
 
-# 路径：原始数据、三张清洗表、特征总表和实验输出。
+# Paths: raw Bloomberg files, three clean tables, the modeling table, and outputs.
 PROJECT_ROOT = Path(__file__).resolve().parent
-RAW_DIR = PROJECT_ROOT / "data" / "raw"  # 17 个 Bloomberg 原始 CSV
+RAW_DIR = PROJECT_ROOT / "data" / "raw"  # 17 Bloomberg CSVs
 CLEAN_DIR = PROJECT_ROOT / "data" / "clean"
 TRADE_PATH = CLEAN_DIR / "trades.parquet"
 BID_PATH = CLEAN_DIR / "bids.parquet"
 ASK_PATH = CLEAN_DIR / "asks.parquet"
-# src/preprocess.py 的输出：每块一张干净的分钟表（目前做到 Steps 1-4）。
-# 和上面三个路径是同一组文件：preprocess 按块名写入，features 按路径读取。
+# One clean minute table per block. preprocess writes them by block name;
+# features reads them by path.
 CLEAN_PATHS = {"trd": TRADE_PATH, "bid": BID_PATH, "ask": ASK_PATH}
 DATASET_PATH = PROJECT_ROOT / "data" / "processed" / "dataset.parquet"
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
-# Step 4b 的诊断表（CSV）存在这里
+# Step 4b diagnostic CSVs.
 DATA_CHECKS_DIR = OUTPUT_DIR / "data_checks"
 
-# 共用数据约定：原始时间已是纽约当地时间，清洗时仅附加时区。
+# Raw timestamps are already New York local time. Cleaning only attaches the zone.
 TIMEZONE = "America/New_York"
 ID_COLUMNS = ["asset", "timestamp"]
 
-# 清洗设置（src/preprocess.py）。
-# 常规交易时段；bar 用开始的那一分钟标记（每天 390 根）
+# Cleaning settings used by src/preprocess.py.
+# Regular trading hours. A bar is labeled by its start minute (390 bars a day).
 RTH_START = "09:30"
 RTH_END = "15:59"
-# Step 4b：至少有这么多个资产同时三块都没有 bar 时，列出这一分钟
+# Step 4b: list a minute when at least this many assets are missing all three blocks.
 OUTAGE_MIN_ASSETS = 3
-# Step 4c：缺失分钟的价格用上一根真实 bar 的 close 填充，最多填这么多分钟；
-# 0 = 价格不填充（保持 NaN）。缺失分钟的 value、volume、ticks 一律为 0
+# Step 4c: fill a missing price with the previous real close, for at most this
+# many minutes. 0 leaves prices as NaN. Missing value, volume, and ticks are 0.
 MAX_FILL_MINUTES = 0
-# Step 4c：Step 4b 发现的数据中断时段（很多资产同时三块都为空）；
-# 这些分钟的价格不填充，并标记为 unknown
+# Minutes found in Step 4b where many assets are empty in all three blocks.
+# Prices in these minutes are not filled, and the minutes are marked unknown.
 DATA_OUTAGES = [("2021-05-05 11:27", "2021-05-05 11:31")]
 
-# 实验选择：从已生成的总表选列，不影响 features.py 生成哪些特征。
-# 每次改下面的设置时同时改 RUN_NAME。验证和测试写到 outputs/<RUN_NAME>/，不会覆盖其他实验。
-# 先保持 RUN_STAGE = "validate"；该目录验证完成后，再把 RUN_STAGE 改成 "test"。
-# 测试使用该目录里保存的特征列表，不会重新读取这里的开关。
+# Experiment switches. Change RUN_NAME whenever the settings below change.
+# Validation and test write to outputs/<RUN_NAME>/ and do not overwrite other runs.
+# Leave RUN_STAGE = "validate" until that directory has a saved configuration,
+# then set it to "test". The test stage uses the saved feature list and does
+# not re-read USE_QUOTE_FEATURES, LOOKBACK_WINDOWS, EXPERIMENTS, or MODELS.
 #
-# 基准（三个流程、三个模型、三个期限）：RUN_NAME = "baseline"，下面保持默认。
-# 回望窗口（只跑 Pipeline 3）：EXPERIMENTS 只留 "normalized_pooled"，
-#   LOOKBACK_WINDOWS 分别设为 (5,)、(15,)、(30,) 和 (1, 5, 15, 30)，RUN_NAME 各用一个。
-#   只含该分钟窗口的列，加上没有分钟窗口的列。跨窗口比值只在相关窗口都选中时保留。
-# 报价和流动性：USE_QUOTE_FEATURES = False，窗口和流程按该实验设定，RUN_NAME 另起。
-#   关掉后去掉全部 10 列：relative_spread、价差均值和标准差、trade_minute_ratio。
-# 日内时段不用单独训练。baseline 测试会按 TEST_TIME_OF_DAY 给出分组指标。
-# volume_tod_zscore 的 20 日回望在 feature_config.py，改它需要重新生成总表。
+# Baseline (three pipelines, three models, three horizons): RUN_NAME = "baseline"
+# and the defaults below.
+# Lookback windows (Pipeline 3 only): set EXPERIMENTS to ["normalized_pooled"]
+# and LOOKBACK_WINDOWS to (5,), (15,), (30,), and (1, 5, 15, 30), each with its
+# own RUN_NAME. A column is kept when every minute window it uses is selected.
+# Windowless columns are always kept. A cross-window ratio is kept only when
+# both of its windows are selected.
+# Quote and liquidity ablation: USE_QUOTE_FEATURES = False, with its own RUN_NAME.
+# That drops all 10 columns: relative_spread, spread mean and standard deviation,
+# and trade_minute_ratio.
+# Time of day does not need a separate fit. A baseline test reports
+# TEST_TIME_OF_DAY groups from the same predictions.
+# The 20-day lookback of volume_tod_zscore is VOLUME_TOD_LOOKBACK_DAYS in
+# feature_config.py. Changing it requires rebuilding the dataset.
 RUN_NAME = "baseline"
 USE_QUOTE_FEATURES = True
 LOOKBACK_WINDOWS = (1, 5, 15, 30)
 
+
 def _feature(column, windows=(), quote=False):
     return {"column": column, "windows": tuple(windows), "quote": quote}
+
 
 _FEATURE_SPECS = []
 for _horizon in (1, 5, 15, 30):
@@ -98,6 +112,7 @@ _FEATURE_SPECS += [
     _feature("day_of_week"),
 ]
 
+
 def _columns_for(use_quote, windows):
     selected = set(windows)
     columns = []
@@ -109,7 +124,9 @@ def _columns_for(use_quote, windows):
         columns.append(spec["column"])
     return columns
 
-# 报价和流动性共 10 列。trade_minute_ratio 统计有成交的分钟比例，框架把它和价差放在同一类。
+
+# Ten quote and liquidity columns. trade_minute_ratio is the share of minutes
+# with a trade, and is grouped with the spread features.
 QUOTE_FEATURES = [spec["column"] for spec in _FEATURE_SPECS if spec["quote"]]
 PRICE_FEATURES = list(PRICE_FEATURE_COLUMNS)
 ACTIVITY_FEATURES = list(ACTIVITY_FEATURE_COLUMNS)
@@ -117,27 +134,28 @@ LIQUIDITY_FEATURES = list(LIQUIDITY_FEATURE_COLUMNS)
 CALENDAR_FEATURES = ["minute_from_open", "day_of_week"]
 CROSS_ASSET_FEATURES = [f"market_{column}" for column in CROSS_ASSET_SOURCE_COLUMNS]
 FEATURE_COLUMNS = _columns_for(USE_QUOTE_FEATURES, LOOKBACK_WINDOWS)
-# 再去掉个别列，不必改上面的开关。
+# Drop individual names without changing the switches above.
 FEATURE_EXCLUDE = []
-# 这些列按类别做 one-hot，不再当作连续数值。新增类别列时把列名加到这里。
+# One-hot encoded. Add a column name here when a new categorical feature is used.
 CATEGORICAL_FEATURES = ["day_of_week"]
 
-# TARGETS 使用期限简称，对应总表中的实际标签列：
-TARGETS = ["5m", "15m", "30m"]  # 本次训练选择的标签。
-# "5m" → "y_log_rv_5m"；"15m" → "y_log_rv_15m"；"30m" → "y_log_rv_30m"。
-ASSETS = []  # 空列表表示使用全部股票。
+# Short horizon names. "5m" -> y_log_rv_5m, and likewise for 15m and 30m.
+TARGETS = ["5m", "15m", "30m"]
+ASSETS = []  # Empty means every asset.
 MODELS = ["ridge", "lasso", "xgboost"]
 EXPERIMENTS = ["individual", "pooled", "normalized_pooled"]
 
-# 运行阶段：先验证选方案，确定并保存配置后再运行 "test"。
+# Validate and save a specification before running "test".
 RUN_STAGE = "validate"
 
-# 未传入 params 时使用的默认参数。这不是调参结果；验证组在每一折里另选参数，
-# 再把选定的字典传给 train_model(..., params=...)。
+# Defaults used when a caller does not pass params. Validation searches
+# PARAM_GRIDS and passes the chosen dictionary to train_model(..., params=...).
 MODEL_PARAMS = {
     "ridge": {"alpha": 1.0},
-    # tol 放宽到 1e-3：价差、滚动合计和均值是完全共线的，默认 1e-4 会让最小的 alpha 迭代到上限。
-    # 预测几乎不变。网格搜索只改 alpha，这里的 max_iter 和 tol 会一起带上。
+    # tol is 1e-3 because spreads and rolling sums versus means are exactly
+    # collinear. The default 1e-4 runs the smallest alpha to the iteration cap.
+    # Predictions are unchanged at the reported precision. The grid overrides
+    # alpha only; max_iter and tol stay with the fitted model.
     "lasso": {"alpha": 1e-3, "max_iter": 20000, "tol": 1e-3},
     "xgboost": {
         "n_estimators": 200,
@@ -154,35 +172,36 @@ MODEL_PARAMS = {
         "verbosity": 0,
     },
 }
-# 线性模型不能接受 NaN，用训练集的中位数填补后，对最终特征矩阵做标准化。
-# normalized_pooled 会先按股票标准化，线性模型再做这一次整体标准化。
-# XGBoost 保留 NaN，不做整体标准化。
+# Linear models cannot take NaN. They are median-imputed, then the finished
+# design matrix is standardized. normalized_pooled standardizes by asset first
+# and then applies this second standardization. XGBoost keeps NaN and skips it.
 PREPROCESS_CONFIG = {
     "impute_strategy": "median",
     "scale_linear_models": True,
 }
 
-# 测试期为一个月，并且 17 只股票在其中每个交易日都有数据。
-# 最早结束的是 NET、USX、TSLA、AMZN，最后交易日都是 2021-07-13。
-# test_end 不含当天，所以最后一根纳入测试的 bar 属于 2021-07-13。
-# 6 月 1 日至 6 月 13 日留在开发集里，最终测试前的重训会用到；不单独作为验证月，
-# 因为这个月被测试起点切开了。
+# One test month on which all 17 assets have a bar every session.
+# NET, USX, TSLA, and AMZN end on 2021-07-13. test_end is exclusive, so the
+# last bar in the test window belongs to 2021-07-13. June 1-13 stays in the
+# development sample and is used by the final refit. It is not a validation
+# month, because the test start splits June.
 SPLIT_CONFIG = {
     "dev_start": "2021-01-01",
-    "test_start": "2021-06-14",   # 含
-    "test_end": "2021-07-14",     # 不含
+    "test_start": "2021-06-14",   # inclusive
+    "test_end": "2021-07-14",     # exclusive
     "val_months": ["2021-03", "2021-04", "2021-05"],
     "gap_minutes": None,
 }
-# 只影响 test 阶段的分组指标，不改变训练样本，也不筛选测试预测。
-# 每个时段左闭右开。bar 记的是起点，当天最后一根是 15:59，所以 end 用 16:00 能覆盖到收盘。
-# 想少测一个时段，从列表里删掉对应的一项即可。
+# Grouping only. This does not change the training rows or drop test predictions.
+# Each window is left-closed and right-open. Bars are labeled by their start, and
+# the last bar of the day is 15:59, so an end of 16:00 includes the close.
+# Delete an entry to skip that period.
 TEST_TIME_OF_DAY = [
     {"name": "opening", "start": "09:30", "end": "11:30"},
     {"name": "midday", "start": "11:30", "end": "14:00"},
     {"name": "closing", "start": "14:00", "end": "16:00"},
 ]
-# 验证组：各模型的候选参数。只写要搜索的参数，其余沿用 MODEL_PARAMS。
+# Candidates. Unlisted settings stay at MODEL_PARAMS.
 PARAM_GRIDS = {
     "ridge": [{"alpha": a} for a in [0.1, 1.0, 10.0, 100.0]],
     "lasso": [{"alpha": a} for a in [1e-4, 1e-3, 1e-2]],
@@ -191,5 +210,5 @@ PARAM_GRIDS = {
         {"max_depth": 6, "learning_rate": 0.05, "n_estimators": 400},
     ],
 }
-# 用各折验证集平均 RMSE（log RV 尺度）选参数，越小越好。
+# Choose the candidate with the lowest mean validation RMSE on log realized volatility.
 SELECTION_METRIC = "rmse"

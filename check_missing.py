@@ -1,9 +1,11 @@
-"""运行 Step 4b 的缺失分钟诊断。在仓库根目录运行：
+"""Run the Step 4b missing-minute diagnostics.
+
+Run from the project root, after python -m src.preprocess:
 
     python check_missing.py
 
-读取 data/clean 中的三张表（要先运行 python -m src.preprocess），
-打印六张表，并存成 CSV 文件放在 outputs/data_checks/。
+Reads the three tables in data/clean, prints the six diagnostic tables, and
+saves them as CSV files in outputs/data_checks/.
 """
 
 import logging

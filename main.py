@@ -1,19 +1,36 @@
-"""训练模型。
+"""Train, validate, and test the intraday volatility models.
 
-验证组拿到一折的训练集后调用 train_model，再用返回对象的 predict 得到预测。
-时间切分、选参和评价不在这里实现。
+Features come only from config.FEATURE_COLUMNS, after FEATURE_EXCLUDE.
+A column added to the modeling table later is ignored until its name is
+listed in the config. A categorical column must also be listed in
+config.CATEGORICAL_FEATURES. Numeric columns need no change to this file.
 
-特征只来自 config.FEATURE_COLUMNS（再去掉 FEATURE_EXCLUDE）。数据组以后
-往总表里加列，不会自动进入模型；把新列名写进配置即可，数值列不用改训练代码。
-类别列还要写进 config.CATEGORICAL_FEATURES。
+From the project root:
+    python main.py                # config.RUN_STAGE, default validate
+    python main.py --stage test   # refit the saved specification and score the holdout
 """
+import argparse
+import gzip
+import json
+import re
+import time
+import warnings
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import numpy as np
 import pandas as pd
 from sklearn.impute import SimpleImputer
+from sklearn.metrics import auc, precision_recall_curve, recall_score
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 import config as cfg
-from src.models import create_lasso, create_ridge, create_xgboost
+from feature_config import CROSS_ASSET_SOURCE_COLUMNS, LABEL_EPSILON
+from src.evaluation import calculate_metrics
+from src.features import cross_asset_features
+from src.models import create_lasso, create_ridge, create_xgboost, historical_baseline
 
 MODEL_FACTORIES = {
     "ridge": create_ridge,
@@ -24,36 +41,41 @@ LINEAR_MODELS = {"ridge", "lasso"}
 MODES = {"individual", "pooled", "normalized_pooled"}
 
 
+# ---------------------------------------------------------------------------
+# Training. Callers pass the training rows. Scaling statistics are fit on
+# those rows only.
+# ---------------------------------------------------------------------------
+
 def selected_feature_columns():
-    """当前要送进模型的特征列。重复列、标签列和主键会被拒绝。"""
+    """Feature columns sent to the model. Duplicates, labels, and keys are rejected."""
     excluded = set(cfg.FEATURE_EXCLUDE)
     columns = [column for column in cfg.FEATURE_COLUMNS if column not in excluded]
     if not columns:
-        raise ValueError("FEATURE_COLUMNS 为空。在 config.py 里选择至少一列特征。")
+        raise ValueError("FEATURE_COLUMNS is empty. Select at least one column in config.py.")
     duplicates = [column for column in columns if columns.count(column) > 1]
     if duplicates:
-        raise ValueError(f"FEATURE_COLUMNS 有重复列: {sorted(set(duplicates))}")
+        raise ValueError(f"FEATURE_COLUMNS has duplicate columns: {sorted(set(duplicates))}")
 
     forbidden = set(cfg.ID_COLUMNS) | set(cfg.LABEL_COLUMNS.values())
     forbidden.update(f"valid_{target}" for target in cfg.LABEL_COLUMNS)
     forbidden.update(f"future_rv_{target}" for target in cfg.LABEL_COLUMNS)
     overlap = [column for column in columns if column in forbidden]
     if overlap:
-        raise ValueError(f"这些列不能作为特征: {overlap}")
+        raise ValueError(f"These columns cannot be features: {overlap}")
     return columns
 
 
 def _as_valid_mask(series):
-    """把有效性标记转成布尔值。总表里的 valid_* 是 bool。"""
+    """Convert a validity flag to booleans. valid_* in the table is bool."""
     if pd.api.types.is_bool_dtype(series):
         return series.fillna(False).to_numpy(dtype=bool)
     if pd.api.types.is_numeric_dtype(series):
         return series.fillna(0).to_numpy(dtype=float) != 0
-    raise TypeError(f"{series.name} 应为布尔列，实际是 {series.dtype}")
+    raise TypeError(f"{series.name} should be boolean, got {series.dtype}")
 
 
 def _one_hot_encoder():
-    """兼容新旧版 scikit-learn 的 OneHotEncoder 参数名。"""
+    """Accept the OneHotEncoder argument name used by either scikit-learn generation."""
     try:
         return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
     except TypeError:
@@ -61,7 +83,7 @@ def _one_hot_encoder():
 
 
 def _fill_stat(stat, empty, zero_empty=False):
-    """把均值或标准差里的缺失和零换成可计算的数。"""
+    """Replace a missing or zero mean or standard deviation with a usable number."""
     invalid = ~np.isfinite(stat)
     if zero_empty:
         invalid = invalid | (stat == 0)
@@ -69,7 +91,7 @@ def _fill_stat(stat, empty, zero_empty=False):
 
 
 def _map_asset_stat(asset, by_asset, fallback):
-    """按股票对齐训练时的均值或标准差；没见过的股票用全体统计量。"""
+    """Align a training mean or standard deviation by asset. An unseen asset uses the pooled statistic."""
     aligned = {
         column: asset.map(by_asset[column]).fillna(fallback[column])
         for column in by_asset.columns
@@ -78,7 +100,7 @@ def _map_asset_stat(asset, by_asset, fallback):
 
 
 class _PreparedModel:
-    """一只已经拟合好的模型，以及只在训练集上估计的填补和标准化。"""
+    """One fitted model, with imputation and scaling estimated on its training rows only."""
 
     def __init__(self, model_name, mode, target, params):
         self.model_name = model_name
@@ -110,11 +132,11 @@ class _PreparedModel:
         self.global_std = None
 
     def fit(self, data, y):
-        """在已经筛过有效标签的 data 上拟合。y 与 data 行序一致。"""
+        """Fit on rows whose label is already valid. y follows the row order of data."""
         self._check_feature_frame(data)
         self.training_assets = data["asset"].astype(str).drop_duplicates().tolist()
         self.n_train_rows = len(data)
-        # 拟合时记下是否标准化。预测时不再读 config，避免之后改配置就把尺度弄乱。
+        # Record scaling at fit time. Prediction does not reread config, so a later edit cannot change the scale.
         self.scale_linear = self.model_name in LINEAR_MODELS and bool(
             cfg.PREPROCESS_CONFIG.get("scale_linear_models", True)
         )
@@ -126,9 +148,9 @@ class _PreparedModel:
         return self
 
     def predict(self, data):
-        """对 data 的每一行给出预测，顺序和索引与输入一致。不按 valid_* 删行。"""
+        """Predict every row of data, in the same order and index. Do not drop rows by valid_*."""
         if not isinstance(data, pd.DataFrame):
-            raise TypeError("predict 需要 DataFrame，列与训练集相同。")
+            raise TypeError("predict requires a DataFrame with the training columns.")
         if data.empty:
             return pd.Series(dtype=float, index=data.index, name="y_pred")
         self._check_feature_frame(data)
@@ -140,9 +162,9 @@ class _PreparedModel:
         required = ["asset", *self.feature_columns]
         missing = [column for column in required if column not in data.columns]
         if missing:
-            raise KeyError(f"数据缺少列: {missing}")
+            raise KeyError(f"Data is missing columns: {missing}")
         if self.mode == "normalized_pooled" and data["asset"].isna().any():
-            raise ValueError("normalized_pooled 的 asset 不能为空。")
+            raise ValueError("normalized_pooled requires a non-null asset.")
 
     def _numeric_frame(self, data):
         if not self.numeric_columns:
@@ -151,7 +173,7 @@ class _PreparedModel:
         return numeric.replace([np.inf, -np.inf], np.nan)
 
     def _fit_asset_scale(self, data):
-        """用每只股票自己的训练均值和标准差。缺失值不参与估计。"""
+        """Use each asset's own training mean and standard deviation. Missing values are excluded."""
         numeric = self._numeric_frame(data)
         if numeric.empty:
             return
@@ -177,7 +199,7 @@ class _PreparedModel:
         if not numeric.empty:
             values = numeric.to_numpy(dtype=float)
             if impute and self.mode == "normalized_pooled":
-                # 按股票标准化后的 0 就是该股票自己的训练均值。
+                # After the asset standardization, 0 is that asset's own training mean.
                 values = np.where(np.isfinite(values), values, 0.0)
             elif impute:
                 if fitting:
@@ -201,10 +223,11 @@ class _PreparedModel:
         if self.mode == "normalized_pooled":
             blocks.append(self._encode_asset(data, fitting))
         if not blocks:
-            raise ValueError("没有可用特征。检查 FEATURE_COLUMNS 和 CATEGORICAL_FEATURES。")
+            raise ValueError("No usable features. Check FEATURE_COLUMNS and CATEGORICAL_FEATURES.")
         features = blocks[0] if len(blocks) == 1 else np.hstack(blocks)
-        # Ridge / Lasso 的惩罚对特征尺度敏感。三种训练方式都在最终矩阵上再做一次
-        # 标准化，包括 one-hot。normalized_pooled 在此之前已经按股票分开标准化。
+        # The ridge and lasso penalties depend on scale. All three modes
+        # standardize the finished matrix, including one-hot columns.
+        # normalized_pooled has already standardized by asset.
         if self.scale_linear:
             if fitting:
                 self.scaler = StandardScaler()
@@ -217,7 +240,7 @@ class _PreparedModel:
         frame = data[self.categorical_columns].copy()
         for column in frame.columns:
             if pd.api.types.is_numeric_dtype(frame[column]):
-                # 1 和 1.0 必须是同一个类别。
+                # 1 and 1.0 must be the same category.
                 frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
         return frame
 
@@ -248,7 +271,7 @@ class _PreparedModel:
 
 
 class _IndividualModels:
-    """每只股票一个模型。预测时按 asset 分发；训练里没见过的股票为 NaN。"""
+    """One model per asset. Predictions are dispatched by asset. An asset absent from training is NaN."""
 
     def __init__(self, models, model_name, target, params):
         self.models = models
@@ -263,9 +286,9 @@ class _IndividualModels:
 
     def predict(self, data):
         if not isinstance(data, pd.DataFrame):
-            raise TypeError("predict 需要 DataFrame，列与训练集相同。")
+            raise TypeError("predict requires a DataFrame with the training columns.")
         if "asset" not in data.columns:
-            raise KeyError("individual 预测需要 asset 列。")
+            raise KeyError("An individual prediction needs an asset column.")
         values = np.full(len(data), np.nan, dtype=float)
         if data.empty:
             return pd.Series(values, index=data.index, name="y_pred")
@@ -279,63 +302,69 @@ class _IndividualModels:
 
 
 def _training_rows(data, target):
-    """只保留这个期限标签有效的行。其他期限的无效标签不影响这一行。"""
+    """Keep rows whose label is valid for this horizon. Another horizon's invalid label does not drop the row."""
     if target not in cfg.LABEL_COLUMNS:
         known = ", ".join(cfg.LABEL_COLUMNS)
-        raise KeyError(f"未知期限 {target!r}。可选: {known}")
+        raise KeyError(f"Unknown horizon {target!r}. Choices: {known}")
     label = cfg.LABEL_COLUMNS[target]
     valid_column = f"valid_{target}"
     feature_columns = selected_feature_columns()
     required = ["asset", "timestamp", label, valid_column, *feature_columns]
     missing = [column for column in required if column not in data.columns]
     if missing:
-        raise KeyError(f"训练集缺少列: {missing}")
+        raise KeyError(f"Training data is missing columns: {missing}")
     if data.duplicated(cfg.ID_COLUMNS).any():
-        raise ValueError("训练集的 (asset, timestamp) 不唯一。")
+        raise ValueError("Training (asset, timestamp) keys are not unique.")
 
     finite = np.isfinite(pd.to_numeric(data[label], errors="coerce").to_numpy(dtype=float))
     mask = _as_valid_mask(data[valid_column]) & finite
     train = data.loc[mask]
     if train.empty:
-        raise ValueError(f"{target} 没有 valid_{target} 为 True 且标签有限的训练行。")
+        raise ValueError(f"{target} has no training rows with valid_{target} true and a finite label.")
     if train["asset"].isna().any():
-        raise ValueError("训练集的 asset 不能为空。")
-    # 训练时不需要调用方的索引。重置后，按股票切分不会因为重复索引对错行。
+        raise ValueError("Training asset cannot be null.")
+    # The caller index is not needed. Resetting it keeps a per-asset slice from matching the wrong row.
     train = train.reset_index(drop=True)
     for column in feature_columns:
         if column in set(cfg.CATEGORICAL_FEATURES):
             continue
         if not pd.api.types.is_numeric_dtype(train[column]):
             raise TypeError(
-                f"{column} 不是数值列。如果它是类别特征，把列名加入 "
-                "config.CATEGORICAL_FEATURES。"
+                f"{column} is not numeric. If it is categorical, add its name to "
+                "config.CATEGORICAL_FEATURES."
             )
     return train, label
 
 
 def train_model(train_data, target, model_name, mode, params=None):
-    """在给定训练集上拟合一个模型，返回带 predict 方法的对象。
+    """Fit one model on the given training rows and return an object with predict.
 
-    调用方负责把数据切到训练集。本函数不读测试集，也不计算指标。
+    The caller supplies the training rows. This function does not read the test
+    set and does not compute metrics.
 
     mode
-        ``individual``：每只股票单独拟合，不做股票 one-hot。
-        ``pooled``：所有股票一起拟合。线性模型用全体训练集做一次标准化。
-        ``normalized_pooled``：先用训练集里每只股票自己的均值和标准差做标准化，
-        并加上股票 one-hot。训练集没见过的股票退回全体均值和标准差，one-hot 为 0。
+        ``individual``: one fit per asset, with no asset one-hot.
+        ``pooled``: one fit on every asset. Linear models are standardized once
+        on the pooled training rows.
+        ``normalized_pooled``: standardize each numeric column with that asset's
+        own training mean and standard deviation, then add an asset one-hot.
+        An asset absent from training uses the pooled mean and standard
+        deviation, and its one-hot is zero.
 
-    Ridge 和 Lasso 在三种方式下都会把最终特征矩阵（含 one-hot）按训练集标准化。
-    线性模型先做中位数填补；XGBoost 保留 NaN，也不做这一次整体标准化。
-    填补和标准化的统计量都只来自这次传入的训练集。``params`` 覆盖 config.MODEL_PARAMS 里的同名项。
+    Ridge and lasso then standardize the finished matrix, including one-hot
+    columns, in all three modes. Linear models are median-imputed first.
+    XGBoost keeps NaN and skips that second standardization. Every imputer,
+    scaler, and encoder is fit only on the rows passed in. ``params`` overrides
+    the same keys in config.MODEL_PARAMS.
     """
     if model_name not in MODEL_FACTORIES:
         known = ", ".join(MODEL_FACTORIES)
-        raise KeyError(f"未知模型 {model_name!r}。可选: {known}")
+        raise KeyError(f"Unknown model {model_name!r}. Choices: {known}")
     if mode not in MODES:
         known = ", ".join(sorted(MODES))
-        raise KeyError(f"未知训练方式 {mode!r}。可选: {known}")
+        raise KeyError(f"Unknown training mode {mode!r}. Choices: {known}")
     if not isinstance(train_data, pd.DataFrame):
-        raise TypeError("train_data 需要是 DataFrame。")
+        raise TypeError("train_data must be a DataFrame.")
 
     resolved = dict(cfg.MODEL_PARAMS.get(model_name, {}))
     if params:
@@ -356,15 +385,15 @@ def train_model(train_data, target, model_name, mode, params=None):
 
 
 def load_dataset(final_test=False, assets=None):
-    """读取 long-format 总表，并检查训练要用的列。"""
+    """Read the long-format modeling table and check the columns training needs."""
     data = pd.read_parquet(cfg.DATASET_PATH)
     missing_id = [column for column in cfg.ID_COLUMNS if column not in data.columns]
     if missing_id:
-        raise KeyError(f"总表缺少主键列: {missing_id}")
+        raise KeyError(f"The modeling table is missing key columns: {missing_id}")
     if not pd.api.types.is_datetime64_any_dtype(data["timestamp"]):
-        raise TypeError("timestamp 需要是 datetime。")
+        raise TypeError("timestamp must be datetime.")
     if data.duplicated(cfg.ID_COLUMNS).any():
-        raise ValueError("总表的 (asset, timestamp) 不唯一。")
+        raise ValueError("The modeling table's (asset, timestamp) keys are not unique.")
 
     assets = cfg.ASSETS if assets is None else assets
     if assets:
@@ -375,31 +404,19 @@ def load_dataset(final_test=False, assets=None):
     missing = [column for column in feature_columns if column not in data.columns]
     for target in cfg.TARGETS:
         if target not in cfg.LABEL_COLUMNS:
-            raise KeyError(f"TARGETS 中的 {target!r} 不在 LABEL_COLUMNS 里。")
+            raise KeyError(f"TARGETS entry {target!r} is not in LABEL_COLUMNS.")
         for column in (cfg.LABEL_COLUMNS[target], f"valid_{target}"):
             if column not in data.columns:
                 missing.append(column)
     if missing:
-        raise KeyError(f"总表缺少训练所需的列: {missing}")
+        raise KeyError(f"The modeling table is missing columns required for training: {missing}")
     return data.sort_values(cfg.ID_COLUMNS).reset_index(drop=True)
 
-import argparse
-import gzip
-import json
-import re
-import time
-import warnings
-from contextlib import contextmanager
-from datetime import datetime
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
-from sklearn.metrics import auc, precision_recall_curve, recall_score
-
-from feature_config import CROSS_ASSET_SOURCE_COLUMNS, LABEL_EPSILON
-from src.evaluation import calculate_metrics
-from src.features import cross_asset_features
-from src.models import historical_baseline
+# ---------------------------------------------------------------------------
+# Validation and test. The test set is reserved here and is not passed to
+# validation.
+# ---------------------------------------------------------------------------
 
 HIGHER_IS_BETTER = {"r2", "r2_vs_baseline", "spearman", "pr_auc", "recall"}
 _FALLBACK_WARNED = False
@@ -414,7 +431,7 @@ def _horizon_minutes(target):
 
 
 def _as_timestamp(value, reference):
-    """把配置里的日期转成与数据相同时区的 Timestamp；总表的 timestamp 带纽约时区。"""
+    """Convert a config date to a Timestamp in the data timezone. The table timestamps are New York time."""
     stamp = pd.Timestamp(value)
     tz = getattr(reference.dt, "tz", None)
     if tz is None:
@@ -423,7 +440,7 @@ def _as_timestamp(value, reference):
 
 
 def _basic_metrics(y_true, y_pred, y_baseline):
-    """评价组的 calculate_metrics 完成前的临时指标，口径相同（log RV 尺度）。"""
+    """Temporary metrics used until calculate_metrics is implemented. Same log-RV scale."""
     error = y_pred - y_true
     result = {
         "n": int(len(y_true)),
@@ -437,7 +454,7 @@ def _basic_metrics(y_true, y_pred, y_baseline):
 
 
 def _metrics(y_true, y_pred, y_baseline=None):
-    """在真实值、预测值（和 baseline）都有效的共同样本上计算指标。"""
+    """Score the rows on which the truth, the prediction, and the baseline are all finite."""
     global _FALLBACK_WARNED
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
@@ -453,7 +470,7 @@ def _metrics(y_true, y_pred, y_baseline=None):
         result = dict(calculate_metrics(y_true, y_pred, y_baseline))
     except NotImplementedError:
         if not _FALLBACK_WARNED:
-            _log("提示：src/evaluation.calculate_metrics 尚未实现，暂用 MAE / RMSE / R² vs baseline")
+            _log("src/evaluation.calculate_metrics is not implemented; using MAE, RMSE, and R-squared versus the baseline.")
             _FALLBACK_WARNED = True
         result = _basic_metrics(y_true, y_pred, y_baseline)
     result.setdefault("n", int(len(y_true)))
@@ -461,13 +478,14 @@ def _metrics(y_true, y_pred, y_baseline=None):
 
 
 def reserve_test(data, split=None):
-    """按 cfg.SPLIT_CONFIG 留出最终 test，返回 development、test。
+    """Hold out the final test set from cfg.SPLIT_CONFIG. Return development, test.
 
-    开发集末尾 t 的标签用到 t+1…t+H，若伸进 test 期，则该期限的 valid 置为 False。
+    A development row at t uses returns through t+H. If that window reaches the
+    test period, valid for that horizon is set to False.
     """
     split = cfg.SPLIT_CONFIG if split is None else split
     if not split:
-        raise ValueError("config.SPLIT_CONFIG 为空。")
+        raise ValueError("config.SPLIT_CONFIG is empty.")
     timestamps = data["timestamp"]
     test_start = _as_timestamp(split["test_start"], timestamps)
 
@@ -482,23 +500,25 @@ def reserve_test(data, split=None):
     test = data.loc[test_mask].copy()
     if development.empty or test.empty:
         raise ValueError(
-            f"开发集 {len(development)} 行、test {len(test)} 行；数据时间范围为 "
-            f"{timestamps.min()} 至 {timestamps.max()}，请检查 config.SPLIT_CONFIG。"
+            f"Development has {len(development)} rows and test has {len(test)}; "
+            f"timestamps run from {timestamps.min()} to {timestamps.max()}. Check config.SPLIT_CONFIG."
         )
 
     for target in cfg.TARGETS:
         crosses = development["timestamp"] + pd.Timedelta(minutes=_horizon_minutes(target)) >= test_start
         development.loc[crosses, f"valid_{target}"] = False
 
-    _log(f"开发集 {len(development):,} 行（{development['timestamp'].min():%Y-%m-%d} 至 "
-         f"{development['timestamp'].max():%Y-%m-%d}）；test {len(test):,} 行已留出，验证阶段不使用")
+    _log(f"Development: {len(development):,} rows "
+         f"({development['timestamp'].min():%Y-%m-%d} to {development['timestamp'].max():%Y-%m-%d}); "
+         f"test: {len(test):,} rows held out and unused during validation")
     return development.reset_index(drop=True), test.reset_index(drop=True)
 
 
 def _task_rows(data, target):
-    """某个期限的评价样本：valid 为真、标签有限、历史 RV baseline 可算。
+    """Rows scored for one horizon: a true validity flag, a finite label, and a historical-RV baseline.
 
-    所有模型和 baseline 都在这批行上比较。特征缺失不删行，由 train_model 处理。
+    Every model and the baseline are compared on these rows. Missing features
+    do not drop a row; train_model handles them.
     """
     label = cfg.LABEL_COLUMNS[target]
     baseline = historical_baseline(data, target)
@@ -511,7 +531,7 @@ def _task_rows(data, target):
 
 
 def _make_folds(rows, target):
-    """扩展窗口时间验证。第 k 折：验证 = 第 k 个验证月；训练 = 满足 t + H < 验证月开始 的全部开发数据。"""
+    """Expanding-window validation. Fold k validates on the k-th validation month and trains on development rows with t + H before that month."""
     split = cfg.SPLIT_CONFIG
     gap = split.get("gap_minutes")
     gap = _horizon_minutes(target) if gap is None else gap
@@ -523,7 +543,7 @@ def _make_folds(rows, target):
         train_index = np.flatnonzero((timestamps < val_start - pd.Timedelta(minutes=gap)).to_numpy())
         val_index = np.flatnonzero(((timestamps >= val_start) & (timestamps < val_end)).to_numpy())
         if len(train_index) == 0 or len(val_index) == 0:
-            warnings.warn(f"{target} 第 {k} 折（{month}）训练或验证为空，跳过", stacklevel=2)
+            warnings.warn(f"{target} fold {k} ({month}) has an empty train or validation slice; skipping", stacklevel=2)
             continue
         folds.append((k, train_index, val_index))
     return folds
@@ -536,7 +556,7 @@ def _full_params(model_name, params):
 
 
 def _select_best(frame, keys, metric):
-    """按各折平均指标选参数。并列时保留网格里更靠前的一组。"""
+    """Choose parameters by the mean metric across folds. A tie keeps the earlier grid point."""
     if frame.empty or metric not in frame.columns:
         return frame.iloc[0:0].copy()
     scored = frame.replace([np.inf, -np.inf], np.nan).dropna(subset=[metric])
@@ -561,19 +581,21 @@ def _prediction_frame(rows, target, mode, model_name, param_id, fold, split, y_p
 
 
 def _experiment_dir(*parts):
-    """当前实验的输出目录：outputs/<RUN_NAME>/...。不同 RUN_NAME 的结果互不覆盖。"""
+    """Output directory for this run: outputs/<RUN_NAME>/... Runs with different names do not overwrite each other."""
     name = str(getattr(cfg, "RUN_NAME", "baseline")).strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
-        raise ValueError("config.RUN_NAME 只能包含字母、数字、下划线和连字符，且不能为空。")
+        raise ValueError("config.RUN_NAME must be non-empty and contain only letters, digits, underscores, and hyphens.")
     return cfg.OUTPUT_DIR.joinpath(name, *parts)
 
 
 def run_validation(development, mode):
-    """只使用开发集做时间验证和选参数，不接收 test。
+    """Validate and choose parameters on the development sample. The test set is not an argument.
 
-    对每个期限、模型和候选参数：每一折用 train_model 在训练段拟合（填补、标准化等
-    只用训练段），对验证段 predict，再计算指标。按 cfg.SELECTION_METRIC 的各折平均
-    选参数。individual 模式下每只股票单独选参，pooled 和 normalized_pooled 仍各共用一组。
+    For each horizon, model, and candidate, every fold fits with train_model on
+    the training slice (imputation and scaling use that slice only), predicts
+    the validation slice, and scores it. The candidate with the best mean of
+    cfg.SELECTION_METRIC across folds is kept. In individual mode each asset
+    chooses its own candidate. Pooled and normalized_pooled share one candidate.
     """
     out_dir = _experiment_dir("validate", mode)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -583,10 +605,10 @@ def run_validation(development, mode):
         rows = _task_rows(development, target)
         folds = _make_folds(rows, target)
         if not folds:
-            warnings.warn(f"{mode} {target} 没有可用的折，跳过", stacklevel=2)
+            warnings.warn(f"{mode} {target} has no usable folds; skipping", stacklevel=2)
             continue
-        _log(f"{mode} | {target} | 样本 {len(rows):,} 行 | " + "，".join(
-            f"折{k} 训练{len(tr):,}/验证{len(va):,}" for k, tr, va in folds))
+        _log(f"{mode} | {target} | {len(rows):,} rows | " + ", ".join(
+            f"fold {k} train {len(tr):,}/val {len(va):,}" for k, tr, va in folds))
 
         for k, _, val_index in folds:
             part = rows.iloc[val_index]
@@ -620,13 +642,13 @@ def run_validation(development, mode):
                             })
                 scores = [r[cfg.SELECTION_METRIC] for r in metric_rows
                           if r["task"] == target and r["model"] == model_name and r["param_id"] == param_id]
-                _log(f"  {mode} | {target} | {model_name:<7} | 参数{param_id} {params} | "
-                     f"平均 {cfg.SELECTION_METRIC} {np.nanmean(scores):.4f} | {time.time() - started:.0f}s")
+                _log(f"  {mode} | {target} | {model_name:<7} | param {param_id} {params} | "
+                     f"mean {cfg.SELECTION_METRIC} {np.nanmean(scores):.4f} | {time.time() - started:.0f}s")
 
     if not metric_rows:
         return {"choices": [], "predictions": pd.DataFrame()}
 
-    # ---- 选参：各折平均。individual 再按股票各选一组 ----
+    # ---- Select by the mean across folds. Individual mode then selects once per asset. ----
     fold_metrics = pd.DataFrame(metric_rows)
     numeric = [c for c in fold_metrics.columns
                if c not in ("task", "model", "param_id", "params", "fold", "asset")
@@ -657,8 +679,8 @@ def run_validation(development, mode):
                 row.asset: json.loads(row.params) for row in part.itertuples()
             }
             distinct = part["params"].nunique()
-            _log(f"  individual | {task} | {model_name:<7} | {len(part)} 只股票各自选参，"
-                 f"{distinct} 组不同参数")
+            _log(f"  individual | {task} | {model_name:<7} | {len(part)} assets, "
+                 f"{distinct} distinct parameter sets")
         best["params_by_asset"] = [
             json.dumps(grids_for.get((row.task, row.model), {}), ensure_ascii=False)
             if row.model != "baseline" else ""
@@ -697,32 +719,32 @@ def run_validation(development, mode):
 
 
 def run_individual(development):
-    """实验一：每只股票分别建模，并按该股票自己的验证误差选超参数。"""
+    """Pipeline 1: one model per asset, with hyperparameters chosen from that asset's validation error."""
     return run_validation(development, mode="individual")
 
 
 def run_pooled(development):
-    """实验二：所有股票合并做模型验证。"""
+    """Pipeline 2: validate one model on the stacked assets."""
     return run_validation(development, mode="pooled")
 
 
 def run_normalized_pooled(development):
-    """实验三：合并验证，每折内部按股票标准化并编码身份。"""
+    """Pipeline 3: pooled validation, with per-asset scaling and an asset identity inside each fold."""
     return run_validation(development, mode="normalized_pooled")
 
 
 def _summarize_validation(results):
-    """汇总三种方式，并在共同样本上比较：只保留每个 (期限, 折) 里所有方案都有预测的行。"""
+    """Summarize the pipelines and compare them on the common sample: a row is kept only when every scheme predicts it for that horizon and fold."""
     out_dir = _experiment_dir("validate")
     out_dir.mkdir(parents=True, exist_ok=True)
     results = [r for r in results if r["choices"]]
     if not results:
-        raise RuntimeError("没有任何验证结果。")
+        raise RuntimeError("Validation produced no results.")
     predictions = pd.concat([r["predictions"] for r in results], ignore_index=True)
     pd.concat([r["fold_metrics"] for r in results]).to_csv(out_dir / "fold_metrics.csv", index=False)
     predictions.to_csv(out_dir / "predictions.csv.gz", index=False)
 
-    # 共同样本：individual 下训练期没有数据的股票（如 COIN 的前两折）没有预测
+    # Common sample: an asset with no training rows, such as COIN in the early folds, has no individual prediction.
     predictions = predictions[np.isfinite(predictions["y_pred"])]
     n_schemes = predictions.groupby("task")[["mode", "model"]].apply(lambda g: len(g.drop_duplicates()))
     counts = predictions.groupby(["task", "fold", "asset", "timestamp"])["y_pred"].transform("size")
@@ -765,28 +787,28 @@ def _summarize_validation(results):
     with open(out_dir / "selected_config.json", "w", encoding="utf-8") as f:
         json.dump(selected, f, ensure_ascii=False, indent=2, default=str)
 
-    _log("验证完成。三种方式在共同样本上的比较（各折平均）：")
+    _log("Validation finished. Common-sample comparison across pipelines (mean over folds):")
     print(comparison.to_string(index=False, float_format="%.4f"))
-    _log(f"结果已保存到 {out_dir}")
+    _log(f"Results saved to {out_dir}")
 
 
 def _read_test_plan(path):
-    """读取验证生成的 choices，也接受之前单独交付的 experiments 格式。"""
+    """Read the choices saved by validation. Also accepts an older experiments list."""
     if not path.is_file():
-        raise FileNotFoundError(f"找不到 {path}，请先运行 validate 阶段。")
+        raise FileNotFoundError(f"Cannot find {path}. Run the validate stage first.")
     with path.open(encoding="utf-8") as stream:
         plan = json.load(stream)
     if not isinstance(plan, dict):
-        raise ValueError("验证配置应为 JSON 对象。")
+        raise ValueError("The validation configuration must be a JSON object.")
     if "dataset_path" in plan and Path(plan["dataset_path"]).name != Path(cfg.DATASET_PATH).name:
-        raise ValueError("当前数据集文件名与验证时不同，检查 --fake 和选参文件。")
+        raise ValueError("The dataset file name differs from validation. Check --fake and the saved configuration.")
 
     if "choices" in plan:
         columns = plan["feature_columns"]
         categories = [column for column in plan.get("categorical_features", cfg.CATEGORICAL_FEATURES)
                       if column in columns]
         if "preprocess_config" not in plan:
-            _log("旧版验证配置未保存预处理设置，使用当前 config.PREPROCESS_CONFIG。")
+            _log("The saved validation configuration has no preprocessing settings; using config.PREPROCESS_CONFIG.")
         runs = []
         for choice in plan["choices"]:
             run = {
@@ -810,57 +832,57 @@ def _read_test_plan(path):
 
 
 def _check_test_runs(runs, available):
-    """在训练前校验全部锁定实验及模型输入。"""
+    """Check every locked experiment and its model inputs before training."""
     if not isinstance(runs, list) or not runs:
-        raise ValueError("配置需要非空的 choices 或 experiments 列表。")
+        raise ValueError("The configuration needs a non-empty choices or experiments list.")
     seen = set()
     for run in runs:
         if not isinstance(run, dict):
-            raise ValueError("experiments 中的每项都应是 JSON 对象。")
+            raise ValueError("Every experiments entry must be a JSON object.")
         run_id = run.get("id", "")
         if (not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", run_id)
                 or run_id.lower() in seen or run_id.lower().startswith("historical_baseline")):
-            raise ValueError(f"实验 id 重复或格式不合法: {run_id!r}")
+            raise ValueError(f"Duplicate or invalid experiment id: {run_id!r}")
         seen.add(run_id.lower())
         if run.get("target") not in cfg.LABEL_COLUMNS or run.get("model") not in MODEL_FACTORIES or run.get("mode") not in MODES:
-            raise ValueError(f"{run_id}: target、model 或 mode 无效。")
+            raise ValueError(f"{run_id}: target, model, or mode is invalid.")
         for key in ("params", "preprocess_config"):
             if not isinstance(run.get(key), dict):
-                raise ValueError(f"{run_id}: 需要锁定的 {key} 字典。")
+                raise ValueError(f"{run_id}: locked {key} must be a dictionary.")
         settings = run["preprocess_config"]
         if ("impute_strategy" not in settings or "scale_linear_models" not in settings
                 or not isinstance(settings["scale_linear_models"], bool)):
-            raise ValueError(f"{run_id}: preprocess_config 需要 impute_strategy 和 scale_linear_models。")
+            raise ValueError(f"{run_id}: preprocess_config needs impute_strategy and scale_linear_models.")
         columns = run.get("feature_columns")
         categories = run.get("categorical_features")
         if (not isinstance(columns, list) or not columns or not isinstance(categories, list)
                 or any(not isinstance(column, str) for column in columns + categories)):
-            raise ValueError(f"{run_id}: 需要 feature_columns 和 categorical_features 列表。")
+            raise ValueError(f"{run_id}: feature_columns and categorical_features must be lists.")
         if not set(categories).issubset(columns):
-            raise ValueError(f"{run_id}: categorical_features 必须来自 feature_columns。")
+            raise ValueError(f"{run_id}: categorical_features must be a subset of feature_columns.")
         missing = set(columns) - available
         if missing:
-            raise ValueError(f"{run_id}: 总表缺少特征 {sorted(missing)}。")
+            raise ValueError(f"{run_id}: the modeling table is missing features {sorted(missing)}.")
         leave_out = run.get("leave_one_asset_out", False)
         if not isinstance(leave_out, bool):
-            raise ValueError(f"{run_id}: leave_one_asset_out 应为 true 或 false。")
+            raise ValueError(f"{run_id}: leave_one_asset_out must be true or false.")
         if leave_out and run["mode"] == "individual":
-            raise ValueError(f"{run_id}: 留一股票实验需要 pooled 或 normalized_pooled。")
+            raise ValueError(f"{run_id}: leave-one-asset-out requires pooled or normalized_pooled.")
         per_asset = run.get("params_by_asset", {})
         if not isinstance(per_asset, dict) or any(not isinstance(params, dict) for params in per_asset.values()):
-            raise ValueError(f"{run_id}: params_by_asset 应将股票代码映射到参数字典。")
+            raise ValueError(f"{run_id}: params_by_asset must map an asset code to a parameter dictionary.")
         if per_asset and run["mode"] != "individual":
-            raise ValueError(f"{run_id}: params_by_asset 只适用于 individual。")
+            raise ValueError(f"{run_id}: params_by_asset applies only to individual mode.")
         classifier = run.get("high_volatility")
         if classifier is not None:
             if leave_out:
-                raise ValueError(f"{run_id}: 高波动分类请配置在普通实验中。")
+                raise ValueError(f"{run_id}: configure high-volatility classification on an ordinary experiment.")
             keys = ("slope", "intercept", "probability_cutoff")
             if (not isinstance(classifier, dict) or any(
                 not isinstance(classifier.get(key), (int, float)) or not np.isfinite(classifier[key])
                 for key in keys
             ) or not 0 < classifier["probability_cutoff"] < 1):
-                raise ValueError(f"{run_id}: 高波动配置需要锁定的 slope、intercept 和 probability_cutoff。")
+                raise ValueError(f"{run_id}: the high-volatility settings need locked slope, intercept, and probability_cutoff.")
         with _frozen_test_config(run):
             selected_feature_columns()
 
@@ -872,26 +894,26 @@ def _ny_time(value):
 
 def _local_timestamps(series):
     if series.isna().any():
-        raise ValueError("timestamp 不能缺失。")
+        raise ValueError("timestamp cannot be missing.")
     return series.dt.tz_localize(cfg.TIMEZONE) if series.dt.tz is None else series.dt.tz_convert(cfg.TIMEZONE)
 
 
 def _test_bounds(split):
     start, cutoff, end = (_ny_time(split[key]) for key in ("dev_start", "test_start", "test_end"))
     if not start < cutoff < end:
-        raise ValueError("dev_start、test_start、test_end 必须依次递增。")
+        raise ValueError("dev_start, test_start, and test_end must be strictly increasing.")
     return start, cutoff, end
 
 
 @contextmanager
 def _frozen_test_config(run):
-    """将保存的配置传给现有训练接口，退出后恢复项目配置。"""
+    """Apply a saved configuration to the training interface, then restore the project configuration."""
     settings = {
         "FEATURE_COLUMNS": run["feature_columns"],
         "FEATURE_EXCLUDE": [],
         "CATEGORICAL_FEATURES": run["categorical_features"],
         "PREPROCESS_CONFIG": run["preprocess_config"],
-        # params 是验证组保存的完整参数。避免重新叠加当前 config 的默认值。
+        # params is the full dictionary saved by validation. Do not overlay the current config defaults.
         "MODEL_PARAMS": {},
     }
     original = {name: getattr(cfg, name) for name in settings}
@@ -905,7 +927,7 @@ def _frozen_test_config(run):
 
 
 def _test_rows(data, target, end):
-    """保留有效标签和完整窗口，剔除跨越已知数据中断的窗口。"""
+    """Keep valid labels and complete windows, and drop windows that cross a known data outage."""
     h = int(target[:-1])
     label = cfg.LABEL_COLUMNS[target]
     times = _local_timestamps(data["timestamp"])
@@ -914,7 +936,7 @@ def _test_rows(data, target, end):
     valid &= np.isfinite(pd.to_numeric(data[label], errors="coerce").to_numpy(dtype=float))
     future_rv = pd.to_numeric(data[f"future_rv_{target}"], errors="coerce").to_numpy(dtype=float)
     valid &= np.isfinite(future_rv) & (future_rv >= 0)
-    # timestamp 是 bar 起点。最后一根 bar 结束时结果才可用。
+    # timestamp is the bar start. The outcome is available when the last bar of the window ends.
     valid &= ((last_bar + pd.Timedelta(minutes=1) <= end) &
               (last_bar.dt.normalize() == times.dt.normalize()) &
               (times.dt.strftime("%H:%M") >= cfg.RTH_START) &
@@ -926,7 +948,7 @@ def _test_rows(data, target, end):
 
 
 def _market_regime(development, test):
-    """用开发期全市场历史 RV 的三分位点定义市场状态。"""
+    """Define the market regime from the terciles of cross-asset historical RV in the development sample."""
     dev_market = development.groupby("timestamp")["rv_30m"].mean().dropna()
     if dev_market.empty:
         return pd.Series("unknown", index=test.index)
@@ -944,7 +966,7 @@ def _fit_test_model(train, test, run, params):
 
 
 def _leave_one_asset_out(train, test, development, test_market, run):
-    """逐股留出，排除被留出股票对训练阶段跨资产特征的贡献。"""
+    """Hold out one asset at a time, and remove that asset from the cross-asset features used in training."""
     prediction = pd.Series(np.nan, index=test.index, dtype=float)
     columns = [
         column for column in CROSS_ASSET_SOURCE_COLUMNS
@@ -953,9 +975,9 @@ def _leave_one_asset_out(train, test, development, test_market, run):
     for asset, held_out in test.groupby("asset", sort=False):
         other_train = train.loc[train["asset"] != asset]
         if other_train.empty:
-            raise ValueError(f"{run['id']}: 留出 {asset} 后没有训练样本。")
+            raise ValueError(f"{run['id']}: no training rows remain after holding out {asset}.")
         if columns:
-            # 市场特征以完整的历史特征网格为参照，包括当时没有有效预测标签的行。
+            # Market features use the full historical feature grid, including rows that had no valid label.
             reference = development.loc[development["asset"] != asset]
             cross = cross_asset_features(reference).set_index(cfg.ID_COLUMNS)
             train_keys = pd.MultiIndex.from_frame(other_train[cfg.ID_COLUMNS])
@@ -988,49 +1010,49 @@ def _experiment_prediction(train, test, development, test_market, run):
 
 
 def _clock_minutes(value):
-    """把 HH:MM 转成从 00:00 起的分钟数。"""
+    """Convert HH:MM to minutes since midnight."""
     parts = str(value).strip().split(":")
     if len(parts) != 2:
-        raise ValueError(f"时段时间必须是 HH:MM，收到 {value!r}。")
+        raise ValueError(f"A period time must be HH:MM, got {value!r}.")
     try:
         hour, minute = int(parts[0]), int(parts[1])
     except ValueError:
-        raise ValueError(f"时段时间必须是 HH:MM，收到 {value!r}。") from None
+        raise ValueError(f"A period time must be HH:MM, got {value!r}.") from None
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError(f"时段时间必须是 HH:MM，收到 {value!r}。")
+        raise ValueError(f"A period time must be HH:MM, got {value!r}.")
     return hour * 60 + minute
 
 
 def _validated_time_windows():
-    """检查 config.TEST_TIME_OF_DAY。时段左闭右开，彼此不能重叠。"""
+    """Check config.TEST_TIME_OF_DAY. Windows are left-closed, right-open, and must not overlap."""
     periods = cfg.TEST_TIME_OF_DAY
     if not isinstance(periods, list) or not periods:
-        raise ValueError("config.TEST_TIME_OF_DAY 至少要有一个时段。")
+        raise ValueError("config.TEST_TIME_OF_DAY needs at least one period.")
     windows = []
     seen = set()
     for item in periods:
         if not isinstance(item, dict):
-            raise ValueError("TEST_TIME_OF_DAY 的每一项都要包含 name、start 和 end。")
+            raise ValueError("Every TEST_TIME_OF_DAY entry needs name, start, and end.")
         name = str(item.get("name", "")).strip()
         if not name or name in seen:
-            raise ValueError(f"时段名称缺失或重复: {name!r}。")
+            raise ValueError(f"Period name is missing or duplicated: {name!r}.")
         seen.add(name)
         start = _clock_minutes(item.get("start"))
         end = _clock_minutes(item.get("end"))
         if start >= end:
-            raise ValueError(f"时段 {name} 的 start 必须早于 end。")
+            raise ValueError(f"Period {name} must have start earlier than end.")
         windows.append({"name": name, "start": start, "end": end})
     ordered = sorted(windows, key=lambda window: (window["start"], window["end"]))
     previous = ordered[0]
     for window in ordered[1:]:
         if window["start"] < previous["end"]:
-            raise ValueError(f"时段 {previous['name']} 和 {window['name']} 有重叠。")
+            raise ValueError(f"Periods {previous['name']} and {window['name']} overlap.")
         previous = window
     return windows
 
 
 def _time_of_day_labels(timestamps):
-    """按配置把测试集的分钟分到时段。落在所选时段之外的行为缺失，不进入时段指标。"""
+    """Assign each test minute to a configured period. A minute outside those periods is missing and is left out of the period metrics."""
     windows = _validated_time_windows()
     clock = _local_timestamps(timestamps)
     minutes = clock.dt.hour * 60 + clock.dt.minute
@@ -1084,7 +1106,7 @@ def _regression_metrics(group):
 
 
 def _classify_high_volatility(frame, train, run):
-    """用验证阶段拟合的概率映射为回归分数生成高波动概率。"""
+    """Turn a regression score into a high-volatility probability with the mapping fit during validation."""
     settings = run["high_volatility"]
     column = f"future_rv_{run['target']}"
     thresholds = train.groupby("asset")[column].quantile(0.9)
@@ -1121,9 +1143,9 @@ def _evaluate_horizon(development, test, runs, regime, split, prediction_file):
     gap = pd.Timedelta(minutes=max(_horizon_minutes(target), split.get("gap_minutes") or 0))
     train = train.loc[_local_timestamps(train["timestamp"]) < cutoff - gap]
     if train.empty or rows.empty:
-        raise ValueError(f"{target}: 清理标签边界后没有足够的开发集或测试集数据。")
+        raise ValueError(f"{target}: not enough development or test rows remain after removing label boundaries.")
     if _local_timestamps(rows["timestamp"]).min() - _local_timestamps(train["timestamp"]).max() < gap:
-        raise ValueError(f"{target}: 开发与测试预测时点之间不足 {gap}。")
+        raise ValueError(f"{target}: the gap between development and test forecast origins is shorter than {gap}.")
 
     frame = rows[cfg.ID_COLUMNS].copy()
     frame["time_of_day"] = _time_of_day_labels(rows["timestamp"])
@@ -1133,7 +1155,7 @@ def _evaluate_horizon(development, test, runs, regime, split, prediction_file):
     frame["y_baseline"] = historical_baseline(rows, target)
     base_valid = np.isfinite(frame["y_baseline"])
     predictions = {}
-    # 标准实验和留一股票实验各自在相同的有效行上比较。
+    # Ordinary experiments and leave-one-asset-out experiments are each compared on their own common valid rows.
     common = {False: base_valid.copy(), True: base_valid.copy()}
     for run in runs:
         prediction = _experiment_prediction(train, rows, development, test, run)
@@ -1144,7 +1166,7 @@ def _evaluate_horizon(development, test, runs, regime, split, prediction_file):
         predictions[run["id"]] = finite
     for leave_out in {run.get("leave_one_asset_out", False) for run in runs}:
         if not common[leave_out].any():
-            raise ValueError(f"{target} leave_one_asset_out={leave_out}: 没有可用于比较模型与基准的共同测试行。")
+            raise ValueError(f"{target} leave_one_asset_out={leave_out}: no common test rows remain for comparing a model with the baseline.")
 
     regression, classification, calibration = [], [], []
     for run in runs + [
@@ -1206,14 +1228,14 @@ def _evaluate_horizon(development, test, runs, regime, split, prediction_file):
 
 
 def run_final_test(development, test, selected=None, output_dir=None):
-    """用完整开发集重训已选实验，并将留出预测和分组指标一次写入。"""
+    """Refit the selected experiments on the development sample and write the holdout predictions and grouped metrics once."""
     if selected is None:
         selected = _read_test_plan(_experiment_dir("validate") / "selected_config.json")
     split = selected["split"]
     output = Path(output_dir or _experiment_dir("test"))
     if output.exists():
         raise FileExistsError(
-            f"输出目录已存在: {output}。换一个 config.RUN_NAME，或删除该目录后再测试。"
+            f"Output directory already exists: {output}. Choose another config.RUN_NAME, or delete the directory before testing."
         )
     time_windows = _validated_time_windows()
     available = set(development.columns) & set(test.columns)
@@ -1229,13 +1251,13 @@ def run_final_test(development, test, selected=None, output_dir=None):
             required.update(CROSS_ASSET_SOURCE_COLUMNS)
     missing = required - available
     if missing:
-        raise ValueError(f"测试所需的数据列缺失: {sorted(missing)}")
+        raise ValueError(f"Columns required by the test are missing: {sorted(missing)}")
     start, cutoff, end = _test_bounds(split)
     dev_times = _local_timestamps(development["timestamp"])
     test_times = _local_timestamps(test["timestamp"])
     if (not dev_times.between(start, cutoff, inclusive="left").all()
             or not test_times.between(cutoff, end, inclusive="left").all()):
-        raise ValueError("传入的开发集与测试集超出了已锁定的日期范围。")
+        raise ValueError("The supplied development or test rows fall outside the locked date range.")
     development = development.reset_index(drop=True)
     test = test.reset_index(drop=True)
     regime = _market_regime(development, test)
@@ -1247,7 +1269,7 @@ def run_final_test(development, test, selected=None, output_dir=None):
         regression, classification, calibration = [], [], []
         with gzip.open(staging / "predictions.csv.gz", "wt", encoding="utf-8", newline="") as predictions:
             for target in dict.fromkeys(run["target"] for run in runs):
-                _log(f"测试 {target}...")
+                _log(f"Testing {target}...")
                 results = _evaluate_horizon(development, test, [run for run in runs if run["target"] == target],
                                             regime, split, predictions)
                 regression.extend(results[0])
@@ -1261,7 +1283,7 @@ def run_final_test(development, test, selected=None, output_dir=None):
         summary.to_csv(staging / "summary.csv", index=False)
         time_metrics = metrics.loc[metrics["group_by"] == "time_of_day"].copy()
         time_metrics.to_csv(staging / "time_of_day_metrics.csv", index=False)
-        _log("测试集各时段指标：")
+        _log("Test metrics by time of day:")
         show = [column for column in (
             "target", "mode", "model", "group", "n", "rmse_log_rv", "mae_log_rv",
             "r2_vs_baseline", "qlike", "spearman",
@@ -1282,16 +1304,16 @@ def run_final_test(development, test, selected=None, output_dir=None):
         }
         (staging / "run_config.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         staging.rename(output)
-    _log(f"最终测试结果: {output}")
+    _log(f"Final test results: {output}")
     return output
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=["validate", "test"], default=cfg.RUN_STAGE)
-    parser.add_argument("--fake", action="store_true", help="读取 data/processed/fake_dataset.parquet")
-    parser.add_argument("--selected-config", type=Path, help="验证配置，默认 outputs/<RUN_NAME>/validate/selected_config.json")
-    parser.add_argument("--test-output", type=Path, help="测试输出目录，默认 outputs/<RUN_NAME>/test")
+    parser.add_argument("--fake", action="store_true", help="Read data/processed/fake_dataset.parquet")
+    parser.add_argument("--selected-config", type=Path, help="Validation configuration. Default: outputs/<RUN_NAME>/validate/selected_config.json")
+    parser.add_argument("--test-output", type=Path, help="Test output directory. Default: outputs/<RUN_NAME>/test")
     args = parser.parse_args(argv)
     if args.fake:
         cfg.DATASET_PATH = cfg.PROJECT_ROOT / "data" / "processed" / "fake_dataset.parquet"
@@ -1302,18 +1324,18 @@ def main(argv=None):
         data = load_dataset(final_test=True, assets=selected.get("assets"))
         development, test = reserve_test(data, selected["split"])
         result = run_final_test(development, test, selected, args.test_output)
-        _log(f"总耗时 {time.time() - started:.0f} 秒")
+        _log(f"Elapsed {time.time() - started:.0f}s")
         return result
 
     if not cfg.FEATURE_COLUMNS or any(t not in cfg.LABEL_COLUMNS for t in cfg.TARGETS):
-        raise ValueError("请先在 config.py 中补充特征列表和任务对应的标签列。")
+        raise ValueError("Set the feature list and the label column for each task in config.py first.")
 
     data = load_dataset()
-    _log(f"读入 {cfg.DATASET_PATH.name}：{len(data):,} 行，{data['asset'].nunique()} 个资产，"
-         f"{len(selected_feature_columns())} 个特征")
+    _log(f"Loaded {cfg.DATASET_PATH.name}: {len(data):,} rows, "
+         f"{data['asset'].nunique()} assets, {len(selected_feature_columns())} features")
     development, test = reserve_test(data)
 
-    # 日常开发只运行这里，test 不传入验证流程。
+    # Validation uses the development sample only. The held-out test set is not passed in.
     results = []
     if "individual" in cfg.EXPERIMENTS:
         results.append(run_individual(development))
@@ -1322,7 +1344,7 @@ def main(argv=None):
     if "normalized_pooled" in cfg.EXPERIMENTS:
         results.append(run_normalized_pooled(development))
     _summarize_validation(results)
-    _log(f"总耗时 {time.time() - started:.0f} 秒")
+    _log(f"Elapsed {time.time() - started:.0f}s")
 
 
 if __name__ == "__main__":

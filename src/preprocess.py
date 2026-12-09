@@ -1,36 +1,37 @@
-"""数据准备。
+"""Build the three clean minute tables.
 
-把 17 个 Bloomberg 原始文件整理成三张干净的分钟表（trade、bid、ask 各一张），
-保存为 data/clean/trades.parquet、bids.parquet、asks.parquet（路径见 config.py）。
-三张表的行完全相同（asset, timestamp）。列依次是：asset、timestamp、
-该块的 7 个字段（open、high、low、close、value、volume、ticks），共 9 列。
-文件里的列名不带块前缀（是 close，不是 trd_close），和 src/features.py 的读法一致；
-本模块内部的总表仍用带前缀的列名，保存时去掉、读回时加上。
+Seventeen Bloomberg files become one trade table, one bid table, and one ask
+table, saved as data/clean/trades.parquet, bids.parquet, and asks.parquet
+(paths in config.py). The three tables have the same (asset, timestamp) rows.
+Each has nine columns: asset, timestamp, and the block fields open, high, low,
+close, value, volume, and ticks. Saved names have no block prefix (close, not
+trd_close), matching src/features.py. Inside this module the combined table
+keeps the prefixes; they are removed on save and restored on read.
 
-每个原始文件按下面的顺序处理：
-    Step 1   readBlocks         把文件切成 trade、bid、ask 三块，每块单独处理
-    Step 2   readBlocks         加上资产名，统一时间戳（两种写法、"#NAME?" 行、
-                                取整到分钟、纽约时区）
-    Step 4a  dropDuplicateBars  每块里每个 (asset, timestamp) 只保留一根 bar；
-                                放在 Step 3 之前，因为合并要求主键唯一
-    Step 3   mergeBlocks        只保留 09:30-15:59，在完整的分钟网格上
-                                合并三块（每个交易日 390 行）
-    Step 4b  addMissingFlags    标记某块没有 bar 的分钟；diagnoseMissing
-                                针对这些分钟回答六个问题（这一步不填充）
-    Step 4c  fillMissingBars    缺失分钟的 value、volume、ticks 设为 0；价格用
-                                当天上一根真实 bar 的 close 填充，最多填
-                                cfg.MAX_FILL_MINUTES 分钟（0 = 价格不填充）
-    Step 5   checkBidAsk        检查 bid 是否系统性地高于 ask；只检查，不改数据，
-                                用 python check_bid_ask.py 单独运行
+Each raw file is processed in this order:
+    Step 1   readBlocks         split the file into trade, bid, and ask
+    Step 2   readBlocks         add the asset and parse timestamps (two formats,
+                                "#NAME?" rows, floor to the minute, New York)
+    Step 4a  dropDuplicateBars  keep one bar per (asset, timestamp) in each block;
+                                this runs before Step 3 because the merge needs unique keys
+    Step 3   mergeBlocks        keep 09:30-15:59 and merge the three blocks onto
+                                the full minute grid (390 rows per session)
+    Step 4b  addMissingFlags    mark minutes with no bar; diagnoseMissing answers
+                                six questions about those minutes and does not fill them
+    Step 4c  fillMissingBars    set missing value, volume, and ticks to 0; fill a
+                                missing price with the previous real close of the day,
+                                for at most cfg.MAX_FILL_MINUTES minutes (0 leaves prices empty)
+    Step 5   checkBidAsk        check whether bid is systematically above ask;
+                                this only checks, and is run with python check_bid_ask.py
 
 
-在仓库根目录运行，生成并保存三张表：
+From the project root:
     python -m src.preprocess
-下面三个检查读取 data/clean 中的三张表，要先运行上面这一步
-（结果表都存到 outputs/data_checks/）：
-    python check_missing.py     Step 4b 缺失诊断
-    python check_fill.py        Step 4c 填充情况
-    python check_bid_ask.py     Step 5 bid/ask 检查
+The three checks below read data/clean and require that command first.
+Their tables are written to outputs/data_checks/:
+    python check_missing.py     Step 4b missing-minute diagnostics
+    python check_fill.py        Step 4c fill summary
+    python check_bid_ask.py     Step 5 bid/ask check
 """
 
 import logging
@@ -44,17 +45,17 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
-# 原始文件的格式
+# Raw-file layout
 # =============================================================================
 
-# 原始文件里的时间戳有两种写法（17 个文件都检查过）：
-#   13 个文件：               "2021-02-01 09:30:00"
-#   AMZN、NFLX、NKE、TSLA：   "1/4/21 9:30"（不补零）
+# Two timestamp spellings appear in the 17 files:
+#   13 files:                 "2021-02-01 09:30:00"
+#   AMZN, NFLX, NKE, TSLA:    "1/4/21 9:30" (no zero padding)
 ISO_FORMAT = "%Y-%m-%d %H:%M:%S"
 US_FORMAT = "%m/%d/%y %H:%M"
 
-# 原始文件的布局：3 块左右并排，每块 8 列，块与块之间隔一列空列。
-# 第 0-3 行是表头。
+# Three blocks sit side by side. Each block is 8 columns, with one empty
+# column between blocks. Rows 0-3 are the header.
 BLOCK_NAMES = {"Trade": "trd", "Bid": "bid", "Ask": "ask"}
 COLUMN_NAMES = {
     "Dates": "timestamp",
@@ -72,45 +73,46 @@ BLOCK_WIDTH = 8
 HEADER_ROW = 3
 FIRST_DATA_ROW = 4
 
-# 人工核对过：NFLX trade 块第一行的 "#NAME?" 就是 2021-02-01 09:30 这根 bar
-# （它的成交量、价格和 09:30 的报价都对得上）。
+# Checked by hand: the "#NAME?" in the first NFLX trade row is the
+# 2021-02-01 09:30 bar. Its volume and prices match the 09:30 quotes.
 TIMESTAMP_FIXES = {("NFLX", "trd"): "2021-02-01 09:30:00"}
 
 
 # =============================================================================
-# Step 1 + Step 2：读取一个文件的三块数据，加上资产名，统一时间戳
+# Steps 1 and 2: read one file, add the asset, and parse timestamps
 # =============================================================================
 
 
 def describeTimeFormats(dateText: pd.Series) -> pd.Series:
-    """统计一列时间戳文本有哪些"形状"（每个数字都替换成 9）。
+    """Count timestamp spellings after replacing every digit with 9.
 
-    用来在解析之前查看有哪些写法。
+    Used to see the formats before parsing.
     """
     shapes = dateText.str.replace(r"\d", "9", regex=True)
     return shapes.value_counts()
 
 
 def parseBarTimes(dateText: pd.Series) -> pd.Series:
-    """把两种原始写法的时间戳文本转成 datetime。
+    """Parse the two raw timestamp spellings into datetimes.
 
-    两种写法都不符合的文本（例如 Excel 的 "#NAME?"）变成 NaT。
+    Text that matches neither spelling, such as Excel "#NAME?", becomes NaT.
     """
     isIso = dateText.str.contains("-", regex=False)
 
     isoTimes = pd.to_datetime(dateText[isIso], format=ISO_FORMAT, errors="coerce")
     usTimes = pd.to_datetime(dateText[~isIso], format=US_FORMAT, errors="coerce")
 
-    # 把两部分按原来的行顺序拼回去
+    # Put the two pieces back in the original row order.
     barTimes = pd.concat([isoTimes, usTimes]).reindex(dateText.index)
     return barTimes
 
 
 def addTimeZone(block: pd.DataFrame) -> pd.DataFrame:
-    """把 `timestamp` 标注为纽约时间，不做任何换算。
+    """Label `timestamp` as New York time without converting the clock.
 
-    原始时间已经是纽约本地时间：2021-03-14 夏令时切换前后，每天第一根
-    trade bar 都是 09:30。如果原始时间是 UTC，它会从 14:30 跳到 13:30。
+    The raw clock is already New York local time: the first trade bar of every
+    day is 09:30 both before and after the 2021-03-14 daylight-saving change.
+    A UTC clock would jump from 14:30 to 13:30.
     """
     out = block.copy()
     out["timestamp"] = out["timestamp"].dt.tz_localize(cfg.TIMEZONE)
@@ -118,17 +120,19 @@ def addTimeZone(block: pd.DataFrame) -> pd.DataFrame:
 
 
 def readBlocks(path: Path) -> dict[str, pd.DataFrame]:
-    """对一个原始文件做 Step 1 + Step 2。
+    """Run Steps 1 and 2 on one raw file.
 
-    三块的长度不同，所以每块单独切出来、单独清洗。先填入人工核对过的时间戳
-    （TIMESTAMP_FIXES）；仍然读不出时间戳的行删除；所有时间戳往下取整到分钟。
+    The three blocks have different lengths, so each is cut out and cleaned on
+    its own. Hand-checked timestamps in TIMESTAMP_FIXES are filled first. Rows
+    whose timestamp still cannot be read are dropped. Every timestamp is floored
+    to the minute.
 
     Returns
     -------
     dict[str, pd.DataFrame]
-        键为 "trd"、"bid"、"ask"。列：asset、timestamp、open、close、high、
-        low、value、volume、ticks。`timestamp` 是纽约时间，表示这根一分钟
-        bar 的开始时刻。
+        Keys are "trd", "bid", and "ask". Columns are asset, timestamp, open,
+        close, high, low, value, volume, and ticks. `timestamp` is New York
+        time and marks the start of the one-minute bar.
     """
     raw = pd.read_csv(path, header=None, dtype=str, keep_default_na=False)
     asset = path.stem
@@ -140,19 +144,19 @@ def readBlocks(path: Path) -> dict[str, pd.DataFrame]:
         blockName = BLOCK_NAMES[raw.iat[0, startCol + 1]]
         endCol = startCol + BLOCK_WIDTH
 
-        # ---- Step 1：切出这一块，整理成一张干净的表 ----
+        # ---- Step 1: cut out this block and make a clean table ----
         block = raw.iloc[FIRST_DATA_ROW:, startCol:endCol].copy()
         block.columns = raw.iloc[HEADER_ROW, startCol:endCol].tolist()
         block = block.rename(columns=COLUMN_NAMES)
 
-        # 较短的块在底部用空行补齐，这里删掉这些空行
+        # A shorter block is padded with blank rows. Drop those rows.
         block = block[block["timestamp"] != ""]
 
         for col in FIELDS:
             block[col] = pd.to_numeric(block[col])
 
-        # ---- Step 2：统一时间戳，加上资产名 ----
-        # 先填入人工核对过的时间戳（见 TIMESTAMP_FIXES）
+        # ---- Step 2: parse timestamps and add the asset name ----
+        # Fill the hand-checked timestamp first (see TIMESTAMP_FIXES).
         if (asset, blockName) in TIMESTAMP_FIXES:
             fixedTime = TIMESTAMP_FIXES[(asset, blockName)]
             block["timestamp"] = block["timestamp"].replace("#NAME?", fixedTime)
@@ -163,7 +167,7 @@ def readBlocks(path: Path) -> dict[str, pd.DataFrame]:
                 fixedTime,
             )
 
-        # 按两种写法解析；仍然读不出的行删除
+        # Parse both spellings and drop rows that are still unreadable.
         dateText = block["timestamp"]
         block["timestamp"] = parseBarTimes(dateText)
         badRows = block["timestamp"].isna()
@@ -178,8 +182,9 @@ def readBlocks(path: Path) -> dict[str, pd.DataFrame]:
             )
         block = block[~badRows]
 
-        # 有 9 个文件在第一天把 bid/ask 的 bar 标成 hh:mm:01，而不是 hh:mm:00。
-        # bar 用开始的那一分钟标记，所以往下取整；否则之后对不上 trade 的 bar。
+        # On the first day, nine files label bid and ask bars as hh:mm:01
+        # rather than hh:mm:00. A bar is named by its start minute, so floor
+        # it; otherwise it will not match the trade bar.
         offMinute = block["timestamp"].dt.second != 0
         if offMinute.any():
             logger.info(
@@ -198,12 +203,12 @@ def readBlocks(path: Path) -> dict[str, pd.DataFrame]:
 
 
 def checkBarTimes(blocks: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """Step 2 的检查：每块一行，看时间戳是否一致。"""
+    """Step 2 check: one row per block, summarizing the timestamps."""
     rows = []
     for blockName, block in blocks.items():
         times = block["timestamp"]
 
-        # 只有 trade 块应该每天都从 09:30 开始
+        # Only the trade block should open at 09:30 every day.
         daysNotAt0930 = None
         if blockName == "trd":
             firstBarOfDay = times.groupby(times.dt.date).min()
@@ -226,29 +231,29 @@ def checkBarTimes(blocks: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
 
 # =============================================================================
-# Step 3：只保留常规交易时段，合并三块
+# Step 3: keep regular trading hours and merge the three blocks
 # =============================================================================
 
 
 def filterTradingHours(block: pd.DataFrame) -> pd.DataFrame:
-    """保留开始时间在 cfg.RTH_START 到 cfg.RTH_END 之间（含两端）的 bar。"""
+    """Keep bars whose start is between cfg.RTH_START and cfg.RTH_END, inclusive."""
     clock = block["timestamp"].dt.strftime("%H:%M")
     inHours = (clock >= cfg.RTH_START) & (clock <= cfg.RTH_END)
     return block[inHours].reset_index(drop=True)
 
 
 def buildMinuteGrid(trd: pd.DataFrame) -> pd.DataFrame:
-    """在该资产有 trade 数据的每一天，列出常规交易时段的每一分钟。
+    """List every regular-hours minute on each day that has trade data.
 
     Returns
     -------
     pd.DataFrame
-        列为 asset、timestamp；每个交易日 390 行。
+        Columns are asset and timestamp, with 390 rows per session.
     """
     asset = trd["asset"].iloc[0]
     days = trd["timestamp"].dt.normalize().unique()
 
-    # 从午夜算起的时间：09:30, 09:31, ..., 15:59
+    # Offsets from midnight: 09:30, 09:31, ..., 15:59.
     start = pd.Timedelta(cfg.RTH_START + ":00")
     end = pd.Timedelta(cfg.RTH_END + ":00")
     minutes = pd.timedelta_range(start, end, freq="min")
@@ -260,23 +265,23 @@ def buildMinuteGrid(trd: pd.DataFrame) -> pd.DataFrame:
 
 
 def mergeBlocks(blocks: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """对一个资产做 Step 3：在完整的分钟网格上合并它的三块数据。
+    """Step 3 for one asset: merge its three blocks onto the full minute grid.
 
-    每个交易日都有常规时段的全部分钟。某块在某一分钟没有 bar 时，它的 7 列
-    为 NaN；Step 4 再诊断这些分钟。各块的列名加上前缀：trd_close、
-    bid_close、ask_close 等。
+    Every regular-hours minute of each session is present. A block with no bar
+    in a minute has NaN in its seven fields; Step 4 diagnoses those minutes.
+    Block columns are prefixed, as in trd_close, bid_close, and ask_close.
 
     Returns
     -------
     pd.DataFrame
-        列为 asset、timestamp、trd_*、bid_*、ask_*；每分钟一行，
-        按 timestamp 排序。
+        Columns are asset, timestamp, trd_*, bid_*, and ask_*. One row per
+        minute, sorted by timestamp.
     """
     merged = buildMinuteGrid(filterTradingHours(blocks["trd"]))
 
     for blockName in BLOCKS:
         block = filterTradingHours(blocks[blockName])
-        # 字段按 open、high、low、close、value、volume、ticks 的顺序排列
+        # Fields stay in open, high, low, close, value, volume, ticks order.
         block = block[["asset", "timestamp"] + FIELDS]
         newNames = {field: f"{blockName}_{field}" for field in FIELDS}
         block = block.rename(columns=newNames)
@@ -288,7 +293,7 @@ def mergeBlocks(blocks: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
 
 def checkMerge(blocks: dict[str, pd.DataFrame], merged: pd.DataFrame) -> dict:
-    """Step 3 的检查：网格大小、主键是否唯一、合并时有没有丢掉 bar。"""
+    """Step 3 check: grid size, unique keys, and whether any bar was dropped."""
     rowsPerDay = merged.groupby(merged["timestamp"].dt.normalize()).size()
     result = {
         "asset": merged["asset"].iloc[0],
@@ -306,16 +311,16 @@ def checkMerge(blocks: dict[str, pd.DataFrame], merged: pd.DataFrame) -> dict:
 
 
 # =============================================================================
-# Step 4a：删除重复的观测
+# Step 4a: drop duplicate observations
 # =============================================================================
 
 
 def dropDuplicateBars(block: pd.DataFrame, blockName: str) -> pd.DataFrame:
-    """每块里每个 (asset, timestamp) 只保留一根 bar。
+    """Keep one bar per (asset, timestamp) inside a block.
 
-    完全相同的副本（每一列都相等）直接删除，并以 INFO 级别记录。同一分钟
-    出现两根不同的 bar 说明数据有问题：保留第一根，并用 warning 列出这些
-    分钟，方便之后人工查看。
+    An exact copy, equal in every column, is dropped and logged at INFO. Two
+    different bars in the same minute are a data problem: the first is kept,
+    and the minutes are listed in a warning for a later look.
     """
     sameMinute = block.duplicated(cfg.ID_COLUMNS, keep="first")
     exactCopy = block.duplicated(keep="first")
@@ -342,16 +347,16 @@ def dropDuplicateBars(block: pd.DataFrame, blockName: str) -> pd.DataFrame:
 
 
 # =============================================================================
-# Step 4b：诊断缺失的分钟
+# Step 4b: diagnose missing minutes
 # =============================================================================
 
 
 def addMissingFlags(merged: pd.DataFrame) -> pd.DataFrame:
-    """标记每块缺失的分钟：新增 trd_missing、bid_missing、ask_missing 三列。
+    """Mark missing minutes with trd_missing, bid_missing, and ask_missing.
 
-    某块在这一分钟没有 bar 时为 True。同一块的 7 列总是同时缺失，所以只看
-    `close` 就够了。这些标记要保留：之后无论怎么填充，都需要知道哪些值是
-    原始数据里本来就有的。
+    A flag is True when that block has no bar in the minute. The seven fields
+    of a block are always missing together, so `close` is enough. The flags
+    stay in the table so a later fill can still tell which values were original.
     """
     out = merged.copy()
     for blockName in BLOCKS:
@@ -360,7 +365,7 @@ def addMissingFlags(merged: pd.DataFrame) -> pd.DataFrame:
 
 
 def allBlocksMissing(marketData: pd.DataFrame) -> pd.Series:
-    """trade、bid、ask 在这一分钟都没有 bar 时为 True。"""
+    """True when trade, bid, and ask all have no bar in the minute."""
     return (
         marketData["trd_missing"]
         & marketData["bid_missing"]
@@ -369,7 +374,7 @@ def allBlocksMissing(marketData: pd.DataFrame) -> pd.Series:
 
 
 def summarizeMissing(marketData: pd.DataFrame) -> pd.DataFrame:
-    """问题 1：每个资产、每块的缺失分钟数和缺失比例。"""
+    """Question 1: missing minutes and missing share by asset and block."""
     byAsset = marketData.groupby("asset")
     table = pd.DataFrame({"minutes": byAsset.size()})
     for blockName in BLOCKS:
@@ -383,15 +388,16 @@ def summarizeMissing(marketData: pd.DataFrame) -> pd.DataFrame:
 
 
 def findMissingRuns(marketData: pd.DataFrame, missing: pd.Series) -> pd.DataFrame:
-    """问题 2：找出每个资产每一天里所有连续缺失的分钟段。
+    """Question 2: every run of consecutive missing minutes, by asset and day.
 
-    `missing` 是 marketData 里的一列 True/False，例如 trd_missing。
-    position 表示这一段的位置："between"（前后都有数据）、"dayStart"
-    （从开盘就开始缺）、"dayEnd"（一直缺到收盘）或 "wholeDay"（整天都缺）。
+    `missing` is a True/False column of marketData, for example trd_missing.
+    position is "between" when data exists on both sides, "dayStart" when the
+    gap opens the session, "dayEnd" when it runs through the close, or
+    "wholeDay" when the whole session is missing.
     """
     day = marketData["timestamp"].dt.date
     previous = missing.groupby([marketData["asset"], day]).shift()
-    # 缺失状态改变，或进入新的资产-日期时，就开始新的一段
+    # Start a new run when the missing flag changes or the asset-day changes.
     runId = (missing != previous).cumsum()
 
     missingRows = marketData.loc[missing, ["asset", "timestamp"]]
@@ -412,9 +418,9 @@ def findMissingRuns(marketData: pd.DataFrame, missing: pd.Series) -> pd.DataFram
 
 
 def summarizeGaps(runs: pd.DataFrame, assets: list[str]) -> pd.DataFrame:
-    """问题 2 的汇总：每个资产两笔成交之间的空档有多长。
+    """Question 2 summary: how long the gaps between trades are, by asset.
 
-    另外加上每天开头和结尾缺失的分钟数。
+    Also records the missing minutes at the open and at the close.
     """
     between = runs[runs["position"] == "between"]
     lengths = between.groupby("asset")["length"]
@@ -446,9 +452,9 @@ def summarizeGaps(runs: pd.DataFrame, assets: list[str]) -> pd.DataFrame:
 
 
 def missingByTimeOfDay(marketData: pd.DataFrame, blockName: str) -> pd.DataFrame:
-    """问题 3：每个资产在一天中每个 30 分钟时段里的缺失比例。
+    """Question 3: missing share by asset in each 30-minute period.
 
-    列 "10:00" 表示 10:00-10:29，……，"15:30" 表示 15:30-15:59。
+    Column "10:00" is 10:00-10:29, and "15:30" is 15:30-15:59.
     """
     halfHour = marketData["timestamp"].dt.floor("30min").dt.strftime("%H:%M")
     shares = marketData.groupby(["asset", halfHour])[f"{blockName}_missing"].mean()
@@ -458,10 +464,10 @@ def missingByTimeOfDay(marketData: pd.DataFrame, blockName: str) -> pd.DataFrame
 
 
 def findDataOutages(marketData: pd.DataFrame) -> pd.DataFrame:
-    """问题 4：很多资产同时三块都没有 bar 的分钟。
+    """Question 4: minutes when many assets have no bar in any block.
 
-    列出至少有 cfg.OUTAGE_MIN_ASSETS 个这样的资产的每一分钟。发生数据中断时，
-    平时几乎从不缺失的资产也会受影响。
+    Lists every minute with at least cfg.OUTAGE_MIN_ASSETS such assets. During
+    a data outage, assets that are otherwise almost never missing are affected.
     """
     emptyRows = marketData[allBlocksMissing(marketData)]
     byMinute = emptyRows.groupby("timestamp")["asset"]
@@ -478,10 +484,11 @@ def findDataOutages(marketData: pd.DataFrame) -> pd.DataFrame:
 
 
 def findMissingDays(marketData: pd.DataFrame) -> pd.DataFrame:
-    """问题 5：某个资产整天都没有数据的交易日。
+    """Question 5: sessions on which an asset has no data at all.
 
-    这些日子根本不在分钟表里，所以缺失标记看不出来。如果某一天在该资产
-    自己的日期范围内，并且其他资产这天有数据，就算作缺失。
+    Those days are absent from the minute table, so the missing flags cannot
+    see them. A day counts as missing when it falls inside the asset's own date
+    range and some other asset has data that day.
     """
     dates = marketData["timestamp"].dt.date
     allDays = sorted(set(dates))
@@ -499,11 +506,12 @@ def findMissingDays(marketData: pd.DataFrame) -> pd.DataFrame:
 def findUnusualDayEdges(
     marketData: pd.DataFrame, tradeRuns: pd.DataFrame
 ) -> pd.DataFrame:
-    """问题 6：一天开头或结尾 trade 缺失的情况，并附上判断用的信息。
+    """Question 6: trade gaps at the open or the close, with context.
 
-    quotes_missing_share 是这些分钟里 bid 和 ask 也缺失的比例。比例高，
-    或者正好是该资产在文件里的最后一天，说明是数据本身不存在（还没上市、
-    导出被截断），而不是市场清淡。
+    quotes_missing_share is the share of those minutes in which bid and ask
+    are also missing. A high share, or the asset's last day in the file, means
+    the data were never there (before listing, or a truncated export) rather
+    than a quiet market.
     """
     edges = tradeRuns[tradeRuns["position"] != "between"].copy()
     quotesMissing = marketData["bid_missing"] & marketData["ask_missing"]
@@ -521,7 +529,7 @@ def findUnusualDayEdges(
 
 
 def diagnoseMissing(marketData: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """Step 4b：关于缺失分钟的六个问题，每个问题一张表。"""
+    """Step 4b: one table for each of the six missing-minute questions."""
     tradeRuns = findMissingRuns(marketData, marketData["trd_missing"])
     assets = sorted(marketData["asset"].unique())
     return {
@@ -535,28 +543,29 @@ def diagnoseMissing(marketData: pd.DataFrame) -> dict[str, pd.DataFrame]:
 
 
 def saveDiagnostics(tables: dict[str, pd.DataFrame]) -> None:
-    """把每张诊断表存成 CSV 文件，放在 cfg.DATA_CHECKS_DIR。"""
+    """Write each diagnostic table to a CSV in cfg.DATA_CHECKS_DIR."""
     cfg.DATA_CHECKS_DIR.mkdir(parents=True, exist_ok=True)
     for name, table in tables.items():
         table.to_csv(cfg.DATA_CHECKS_DIR / f"{name}.csv", index=False)
 
 
 # =============================================================================
-# Step 4c：填充缺失的分钟
-#   - 价格字段（open、high、low、close）= 当天上一根真实 bar 的 close，
-#     最多填 cfg.MAX_FILL_MINUTES 分钟，超过之后保持缺失；
-#     cfg.MAX_FILL_MINUTES = 0 时价格完全不填充
-#   - 活跃度字段（value、volume、ticks）：所有缺失分钟都设为 0
-#   - 无法判断发生了什么的分钟（"unknown"）：价格始终保持缺失，
-#     value、volume、ticks 同样是 0；{block}_unknown 只留在总表里
+# Step 4c: fill missing minutes
+#   - Price fields (open, high, low, close) take the previous real close of the
+#     day, for at most cfg.MAX_FILL_MINUTES minutes, and stay missing after that.
+#     cfg.MAX_FILL_MINUTES = 0 leaves every price unfilled.
+#   - Activity fields (value, volume, ticks) are 0 in every missing minute.
+#   - Minutes whose state cannot be judged ("unknown") keep a missing price.
+#     Their value, volume, and ticks are also 0. {block}_unknown stays only on
+#     the combined table.
 # =============================================================================
 
 
 def checkWholeBars(marketData: pd.DataFrame) -> None:
-    """如果某一分钟的 bar 只缺了 7 个字段中的一部分，就报错停下。
+    """Stop if a minute is missing only some of a block's seven fields.
 
-    用 close 填充这种 bar 会掩盖它真实的价格区间，需要单独处理。
-    目前的数据里没有这种情况。
+    Filling that bar from close would hide its real price range, so it needs
+    its own treatment. The current files have no such bars.
     """
     for blockName in BLOCKS:
         columns = [f"{blockName}_{field}" for field in FIELDS]
@@ -570,13 +579,14 @@ def checkWholeBars(marketData: pd.DataFrame) -> None:
 
 
 def findUnknownMinutes(marketData: pd.DataFrame, blockName: str) -> pd.Series:
-    """某块没有 bar、并且无法判断这一分钟有没有交易时为 True。
+    """True when a block has no bar and it is not clear whether the minute traded.
 
-    三种情况，都是在 Step 4b 中发现的：
-    - 落在 cfg.DATA_OUTAGES 所列数据中断时段内的分钟；
-    - 该块在文件中第一根 bar 之前的分钟（例如 COIN 在 2021-04-14 上市之前）；
-    - 该块在文件中最后一根 bar 之后的分钟（NET、NKE、TSLA、USX 的导出
-      在最后一天提前截断）。
+    Three cases, all found in Step 4b:
+    - the minute falls in an outage listed in cfg.DATA_OUTAGES;
+    - the minute is before the block's first bar in the file (COIN before its
+      2021-04-14 listing);
+    - the minute is after the block's last bar (the NET, NKE, TSLA, and USX
+      exports stop early on their last day).
     """
     missing = marketData[f"{blockName}_missing"]
     times = marketData["timestamp"]
@@ -596,31 +606,32 @@ def findUnknownMinutes(marketData: pd.DataFrame, blockName: str) -> pd.Series:
 
 
 def countMinutesSince(marketData: pd.DataFrame, blockName: str) -> pd.Series:
-    """距当天该块上一根真实 bar 的分钟数。
+    """Minutes since the block's previous real bar on the same day.
 
-    真实 bar 上为 0；当天第一根真实 bar 之前为缺失（NaN）；不跨天。
+    A real bar is 0. Minutes before the day's first real bar are missing
+    (NaN). The count does not cross the day.
     """
     missing = marketData[f"{blockName}_missing"]
     day = marketData["timestamp"].dt.date
 
-    # 数一数当天到目前为止有几根真实 bar；真实 bar 后面的缺失行和它的计数相同，
-    # 所以在每个 (asset, day, 计数) 组内数行号：真实 bar 上是 0，
-    # 后面的缺失分钟依次是 1, 2, 3, ...
+    # Count real bars so far today. Missing rows after a real bar share its
+    # count, so the row number inside each (asset, day, count) group is 0 on
+    # the real bar and 1, 2, 3, ... on the missing minutes after it.
     barsSoFar = (~missing).astype(int).groupby([marketData["asset"], day]).cumsum()
     minutesSince = marketData.groupby([marketData["asset"], day, barsSoFar]).cumcount()
-    return minutesSince.where(barsSoFar > 0)  # 当天还没有真实 bar
+    return minutesSince.where(barsSoFar > 0)  # no real bar yet today
 
 
 def fillMissingBars(marketData: pd.DataFrame, blockName: str) -> pd.DataFrame:
-    """对一块数据（trd、bid 或 ask）做 Step 4c。
+    """Run Step 4c on one block (trd, bid, or ask).
 
-    新增三列：
-    - {block}_minutes_since：距当天该块上一根真实 bar 的分钟数
-      （真实 bar 上为 0；当天第一根 bar 之前为缺失）；
-    - {block}_filled：价格是从之前的 bar 填过来的为 True；
-    - {block}_unknown：无法判断这一分钟有没有交易的为 True，这些分钟的
-      价格不填充（见 findUnknownMinutes）。
-    真实的 bar 不会被改动，也不会跨天填充。
+    Three columns are added:
+    - {block}_minutes_since: minutes since the block's previous real bar today
+      (0 on a real bar; missing before the day's first bar);
+    - {block}_filled: True when the price was carried forward from an earlier bar;
+    - {block}_unknown: True when it is unclear whether the minute traded. Those
+      prices are not filled (see findUnknownMinutes).
+    A real bar is not changed, and nothing is filled across the day.
     """
     out = marketData.copy()
     missing = out[f"{blockName}_missing"]
@@ -634,7 +645,7 @@ def fillMissingBars(marketData: pd.DataFrame, blockName: str) -> pd.DataFrame:
     for field in ["open", "high", "low", "close"]:
         out.loc[canFill, f"{blockName}_{field}"] = lastClose[canFill]
 
-    # 所有缺失分钟的 value、volume、ticks 都设为 0
+    # Every missing minute gets 0 for value, volume, and ticks.
     for field in ["value", "volume", "ticks"]:
         out.loc[missing, f"{blockName}_{field}"] = 0.0
 
@@ -645,15 +656,16 @@ def fillMissingBars(marketData: pd.DataFrame, blockName: str) -> pd.DataFrame:
 
 
 def summarizeFill(marketData: pd.DataFrame) -> pd.DataFrame:
-    """Step 4c 的检查：每块的缺失分钟分别被怎样处理。
+    """Step 4c check: how each block's missing minutes were treated.
 
-    每个缺失分钟正好属于下面四类中的一类：
-    - filled：价格已填充；
-    - over_fill_limit：距当天上一根真实 bar 超过 cfg.MAX_FILL_MINUTES 分钟，
-      价格没填（L = 0 时，所有普通的没成交分钟都在这一类）；
-    - no_earlier_bar：当天还没有真实 bar，价格没填；
-    - unknown：没有数据的分钟，价格始终不填。
-    所以 missing = filled + over_fill_limit + no_earlier_bar + unknown。
+    Every missing minute falls in exactly one of four classes:
+    - filled: the price was filled;
+    - over_fill_limit: more than cfg.MAX_FILL_MINUTES from the previous real
+      bar, so the price was not filled (with L = 0, every ordinary no-trade
+      minute is in this class);
+    - no_earlier_bar: the day has no real bar yet, so the price was not filled;
+    - unknown: a minute with no data, whose price is never filled.
+    Therefore missing = filled + over_fill_limit + no_earlier_bar + unknown.
     """
     rows = []
     for blockName in BLOCKS:
@@ -681,24 +693,24 @@ def summarizeFill(marketData: pd.DataFrame) -> pd.DataFrame:
 
 
 # =============================================================================
-# Step 5：检查 bid 是否系统性地高于 ask（只检查，不改数据）
+# Step 5: check whether bid is systematically above ask (check only)
 # =============================================================================
 
 
 def checkBidAsk(bid: pd.DataFrame, ask: pd.DataFrame) -> pd.DataFrame:
-    """按资产统计 bid 高于 ask 的分钟有多少。
+    """Count, by asset, the minutes in which bid is above ask.
 
-    bid、ask 是 loadCleanTables 读回的两张表（列名带块前缀），逐行对齐。
-    只比较 bid 和 ask 在这一分钟都有真实记录的分钟（volume > 0），
-    填充的价格不参与比较。
-    价差 = ask_close - bid_close：大于 0 正常；等于 0 为 locked；
-    小于 0 为 crossed（bid 高于 ask，倒挂）。
+    bid and ask are the tables returned by loadCleanTables, with block prefixes
+    and aligned row by row. Only minutes with a real record on both sides
+    (volume > 0) are compared. Filled prices are excluded.
+    The spread is ask_close - bid_close: positive is normal, zero is locked,
+    and negative is crossed (bid above ask).
 
     Returns
     -------
     pd.DataFrame
-        每个资产一行：minutes_compared（参与比较的分钟数）、crossed、
-        crossed_share、locked、locked_share。
+        One row per asset: minutes_compared, crossed, crossed_share, locked,
+        and locked_share.
     """
     if not bid[cfg.ID_COLUMNS].equals(ask[cfg.ID_COLUMNS]):
         raise ValueError(
@@ -720,38 +732,39 @@ def checkBidAsk(bid: pd.DataFrame, ask: pd.DataFrame) -> pd.DataFrame:
 
 
 # =============================================================================
-# 保存：每块一张表
+# Save: one table per block
 # =============================================================================
 
 
 def splitBlocks(marketData: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """把合并后的总表拆成每块一张表（trd、bid、ask）。
+    """Split the combined table into one table per block (trd, bid, ask).
 
-    每张表都保留总表的全部行，所以三张表逐行对齐。列依次是：asset、
-    timestamp、该块的 7 个字段（open、high、low、close、value、volume、
-    ticks），共 9 列，列名不带块前缀。Step 4b、4c 的标记列（missing、
-    filled、unknown、minutes_since）只留在总表里，不放进这三张表。
+    Each table keeps every row, so the three tables stay aligned. Columns are
+    asset, timestamp, and the block's seven fields (open, high, low, close,
+    value, volume, ticks): nine columns, with no block prefix. The Step 4b and
+    4c flags (missing, filled, unknown, minutes_since) stay on the combined
+    table and are not written into these three.
     """
     tables = {}
     for blockName in BLOCKS:
         fieldColumns = [f"{blockName}_{field}" for field in FIELDS]
         table = marketData[cfg.ID_COLUMNS + fieldColumns]
-        # 去掉块前缀（trd_close → close）：src/features.py 按无前缀的列名读取
+        # Drop the block prefix (trd_close -> close). features.py reads the plain names.
         tables[blockName] = table.rename(columns=dict(zip(fieldColumns, FIELDS)))
     return tables
 
 
 # =============================================================================
-# 读取：data/clean 中的三张表（Step 4、Step 5 的检查用）
+# Read the three data/clean tables (used by the Step 4 and Step 5 checks)
 # =============================================================================
 
 
 def loadCleanTables() -> dict[str, pd.DataFrame]:
-    """读取 data/clean 中的三张表，键为 "trd"、"bid"、"ask"。
+    """Read the three data/clean tables, keyed by "trd", "bid", and "ask".
 
-    文件里的列名不带块前缀；读回后加上前缀（close → bid_close），
-    这样三张表可以按列拼成总表，检查函数也沿用总表的列名。
-    需要先运行 python -m src.preprocess 生成这三张表。
+    Saved names have no block prefix. The prefix is restored on read (close
+    becomes bid_close) so the tables can be joined by column and the checks
+    can use the combined-table names. Run python -m src.preprocess first.
     """
     tables = {}
     for blockName in BLOCKS:
@@ -765,15 +778,16 @@ def loadCleanTables() -> dict[str, pd.DataFrame]:
 
 
 def loadCleanData() -> pd.DataFrame:
-    """读取 data/clean 中的三张表，拼成一张总表，并补回检查要用的标记列。
+    """Read the three data/clean tables, join them, and restore the check flags.
 
-    三张表逐行对齐，所以直接按列拼在一起。标记列从数据本身重新算出来，
-    规则和 Step 4b、4c 相同：
-    - {block}_missing：volume == 0（真实记录的 volume 一定大于 0）；
-    - {block}_minutes_since：见 countMinutesSince；
-    - {block}_filled：缺失、但价格不是空值（被填充过）；
-    - {block}_unknown：见 findUnknownMinutes。
-    改了 cfg.MAX_FILL_MINUTES 以后，要先重新生成三张表，再运行检查。
+    The tables are row-aligned, so they are concatenated by column. The flags
+    are recomputed from the data with the Step 4b and 4c rules:
+    - {block}_missing: volume == 0 (a real record always has volume > 0);
+    - {block}_minutes_since: see countMinutesSince;
+    - {block}_filled: missing, but the price is not null (it was filled);
+    - {block}_unknown: see findUnknownMinutes.
+    After changing cfg.MAX_FILL_MINUTES, rebuild the three tables before
+    running the checks.
     """
     tables = loadCleanTables()
     marketData = tables["trd"]
@@ -797,12 +811,12 @@ def loadCleanData() -> pd.DataFrame:
 
 
 # =============================================================================
-# 生成总表：对全部 17 个文件运行 Steps 1、2、4a、3、4b 和 4c
+# Build the combined table: Steps 1, 2, 4a, 3, 4b, and 4c on all 17 files
 # =============================================================================
 
 
 def buildMarketData() -> pd.DataFrame:
-    """对每个原始文件运行 Steps 1-4，再把所有资产纵向拼成一张表。"""
+    """Run Steps 1-4 on every raw file and stack the assets into one table."""
     tables = []
     for path in sorted(cfg.RAW_DIR.glob("*.csv")):
         blocks = readBlocks(path)  # Steps 1-2
