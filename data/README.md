@@ -179,9 +179,7 @@ metrics.
 ### 5.2 Estimation-window experiment (Section 4.2, Table 8)
 
 This experiment compares 1-, 5-, 15- and 30-minute look-back feature sets with the
-all-predictor model (`window_all`), using the normalized-pooled pipeline. It was run
-with `run_part2.py`.
-
+all-predictor model (`window_all`), using the normalized-pooled pipeline.
 
 
 The outputs are in `outputs/part2/`. `design.json` records SHA-256 hashes of the dataset
