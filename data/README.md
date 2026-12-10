@@ -182,8 +182,7 @@ This experiment compares 1-, 5-, 15- and 30-minute look-back feature sets with t
 all-predictor model (`window_all`), using the normalized-pooled pipeline. It was run
 with `run_part2.py`.
 
-> ⚠️ `run_part2.py` is not yet in this repository. Its author should commit it and add
-> the run command here.
+
 
 The outputs are in `outputs/part2/`. `design.json` records SHA-256 hashes of the dataset
 and of every source file used.
