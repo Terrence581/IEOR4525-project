@@ -1,6 +1,6 @@
 # Forecasting Intraday Volatility — Reproducibility Guide
 
-IEOR 4500/4525 group project. We forecast realized volatility (RV) over the next
+IEOR 4525 group project. We forecast realized volatility (RV) over the next
 H ∈ {5, 15, 30} minutes for 17 assets, using one-minute Bloomberg trade, bid and ask
 bars. The models are Ridge, Lasso and XGBoost, each trained under three pipelines
 (individual, pooled, normalized pooled). Historical volatility is the benchmark.
