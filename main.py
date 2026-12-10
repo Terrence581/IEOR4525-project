@@ -28,7 +28,6 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 import config as cfg
 from feature_config import CROSS_ASSET_SOURCE_COLUMNS, LABEL_EPSILON
-from src.evaluation import calculate_metrics
 from src.features import cross_asset_features
 from src.models import create_lasso, create_ridge, create_xgboost, historical_baseline
 
@@ -419,7 +418,6 @@ def load_dataset(final_test=False, assets=None):
 # ---------------------------------------------------------------------------
 
 HIGHER_IS_BETTER = {"r2", "r2_vs_baseline", "spearman", "pr_auc", "recall"}
-_FALLBACK_WARNED = False
 
 
 def _log(message):
@@ -440,7 +438,7 @@ def _as_timestamp(value, reference):
 
 
 def _basic_metrics(y_true, y_pred, y_baseline):
-    """Temporary metrics used until calculate_metrics is implemented. Same log-RV scale."""
+    """Validation metrics on the log-RV scale."""
     error = y_pred - y_true
     result = {
         "n": int(len(y_true)),
@@ -455,7 +453,6 @@ def _basic_metrics(y_true, y_pred, y_baseline):
 
 def _metrics(y_true, y_pred, y_baseline=None):
     """Score the rows on which the truth, the prediction, and the baseline are all finite."""
-    global _FALLBACK_WARNED
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
     mask = np.isfinite(y_true) & np.isfinite(y_pred)
@@ -466,15 +463,7 @@ def _metrics(y_true, y_pred, y_baseline=None):
     y_true, y_pred = y_true[mask], y_pred[mask]
     if len(y_true) == 0:
         return {"n": 0}
-    try:
-        result = dict(calculate_metrics(y_true, y_pred, y_baseline))
-    except NotImplementedError:
-        if not _FALLBACK_WARNED:
-            _log("src/evaluation.calculate_metrics is not implemented; using MAE, RMSE, and R-squared versus the baseline.")
-            _FALLBACK_WARNED = True
-        result = _basic_metrics(y_true, y_pred, y_baseline)
-    result.setdefault("n", int(len(y_true)))
-    return result
+    return _basic_metrics(y_true, y_pred, y_baseline)
 
 
 def reserve_test(data, split=None):
